@@ -489,6 +489,16 @@ miniz_oxide.opt-level = 3
 inherits = "release"
 lto = "thin"
 
+# Fast local release profile for personal builds: skips ThinLTO, DWARF debuginfo,
+# and dsymutil packing while retaining incremental compilation.
+[profile.release-fast]
+inherits = "release"
+opt-level = 2
+lto = false
+debug = 0
+split-debuginfo = "off"
+incremental = true
+
 # A shorthand profile for `release-lto`.
 # Windows enforces that any path is a maximum of 255 characters and
 # the length of this profile is sufficiently long that it can cause

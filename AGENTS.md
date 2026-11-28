@@ -7,6 +7,10 @@ This file provides guidance when working with code in this repository.
 - This repository (`origin`: `git@github.com:JasonWu1111/warp.git`) is a **personal customized fork** of Warp (`upstream`: `https://github.com/warpdotdev/warp.git`).
 - **`my-warp-lite`** is the default branch and the primary branch for personal customizations. Do daily development, commits, and pushes on `my-warp-lite` (or feature branches targeting `my-warp-lite` on `origin`).
 - **`master`** tracks `upstream/master` for syncing upstream updates. Keep `master` clean of personal customizations, and do not push to or open PRs against `upstream` unless explicitly requested.
+- **Local Verification & Packaging Preference**:
+  - For day-to-day feature development and verification, prefer the `dev` profile via `./script/build-oss-local` (or `WARP_SKIP_COMMON_SKILLS_INSTALL=1 ./script/run`) rather than full `release-lto` DMG bundling.
+  - When a fast optimized local `.app` is needed without DMG overhead, use `./script/build-oss-local --release-fast` (backed by `[profile.release-fast]` in `Cargo.toml`).
+  - Only run full `./script/bundle -c oss --nouniversal --nosign` (`release-lto` + `.dmg`) when explicitly preparing a final release/installable DMG.
 
 ## Development Commands
 
