@@ -2,6 +2,12 @@
 
 This file provides guidance when working with code in this repository.
 
+## Personal Fork & Branch Context
+
+- This repository (`origin`: `git@github.com:JasonWu1111/warp.git`) is a **personal customized fork** of Warp (`upstream`: `https://github.com/warpdotdev/warp.git`).
+- **`my-warp-lite`** is the default branch and the primary branch for personal customizations. Do daily development, commits, and pushes on `my-warp-lite` (or feature branches targeting `my-warp-lite` on `origin`).
+- **`master`** tracks `upstream/master` for syncing upstream updates. Keep `master` clean of personal customizations, and do not push to or open PRs against `upstream` unless explicitly requested.
+
 ## Development Commands
 
 ### Build and Run
