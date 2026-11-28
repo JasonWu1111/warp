@@ -4,6 +4,8 @@ mod imp;
 
 pub use imp::TempBootstrapFile;
 
+use crate::terminal::ShellLaunchData;
+use crate::terminal::bootstrap::is_container_subshell;
 use crate::terminal::model::session::{BootstrapSessionType, SessionInfo};
 use crate::terminal::shell::ShellType;
 
@@ -47,7 +49,13 @@ pub fn permanent_bootstrap_file(
     shell_type: ShellType,
     pending_session_info: &SessionInfo,
 ) -> Option<Vec<u8>> {
-    if pending_session_info.session_type != BootstrapSessionType::Local {
+    if pending_session_info.session_type != BootstrapSessionType::Local
+        || is_container_subshell(pending_session_info)
+        || matches!(
+            pending_session_info.launch_data,
+            Some(ShellLaunchData::DockerSandbox { .. })
+        )
+    {
         return None;
     }
 

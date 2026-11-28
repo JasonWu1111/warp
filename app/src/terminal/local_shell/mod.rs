@@ -7,6 +7,7 @@ use anyhow::{Result, anyhow};
 use command::r#async::Command;
 #[cfg(feature = "local_tty")]
 use futures::future::{BoxFuture, FutureExt};
+use warp_core::channel::ChannelState;
 use warpui::{Entity, ModelContext, SingletonEntity};
 
 use super::local_tty::shell::ShellStarter;
@@ -105,28 +106,30 @@ impl LocalShellState {
 
         let shell_path = shell_starter.logical_shell_path().to_owned();
         let shell_type = shell_starter.shell_type();
-        let clone = shell_path.clone();
 
-        let command = match shell_type {
-            ShellType::Bash | ShellType::Zsh => "echo $PATH",
-            ShellType::Fish => "env | grep PATH",
-            ShellType::PowerShell => "echo $Env:PATH",
-        };
+        // In local-only mode, Warp Drive external secrets (the sole consumer of
+        // `path_env_var`) are disabled, so skip spawning an extra login shell at
+        // app startup that would contend with the initial terminal session.
+        if !ChannelState::is_local_only() {
+            let clone = shell_path.clone();
+            let command = match shell_type {
+                ShellType::Bash | ShellType::Zsh => "echo $PATH",
+                ShellType::Fish => "env | grep PATH",
+                ShellType::PowerShell => "echo $Env:PATH",
+            };
 
-        // Execute a command to fetch the user's PATH var, and store it
-        // in the associated field
-        ctx.spawn(
-            async move { execute_command(shell_type, clone, None, command).await },
-            |me, res, _| match me {
-                LocalShellState::Loaded(local_shell_state) => {
-                    // Trim to remove trailing newline from `echo $PATH` output
-                    local_shell_state.path_env_var = res.ok().map(|s| s.trim().to_string());
-                }
-                LocalShellState::NotLoaded => {
-                    log::warn!("Tried to execute a command on LocalShell that wasn't loaded")
-                }
-            },
-        );
+            ctx.spawn(
+                async move { execute_command(shell_type, clone, None, command).await },
+                |me, res, _| match me {
+                    LocalShellState::Loaded(local_shell_state) => {
+                        local_shell_state.path_env_var = res.ok().map(|s| s.trim().to_string());
+                    }
+                    LocalShellState::NotLoaded => {
+                        log::warn!("Tried to execute a command on LocalShell that wasn't loaded")
+                    }
+                },
+            );
+        }
 
         Self::Loaded(LocalShell {
             shell_type,
