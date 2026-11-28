@@ -922,6 +922,8 @@ pub struct PaneGroup {
     pub left_panel_open: bool,
     /// If the right panel is open for this pane group
     pub right_panel_open: bool,
+    /// Which content surface is displayed in the right panel for this pane group.
+    pub right_panel_mode: crate::workspace::view::right_panel::RightPanelMode,
     /// If the right panel is maximized
     pub is_right_panel_maximized: bool,
 
@@ -3206,6 +3208,7 @@ impl PaneGroup {
             pane_with_open_auth_secret_delete_confirmation_dialog: None,
             pane_with_open_agent_assisted_environment_modal: None,
             right_panel_open: false,
+            right_panel_mode: crate::workspace::view::right_panel::RightPanelMode::CodeReview,
             left_panel_open: false,
             is_right_panel_maximized: false,
             pending_ambient_agent_conversation_restorations: HashMap::new(),
@@ -3914,6 +3917,7 @@ impl PaneGroup {
             }
             PaneGroupFocusEvent::InSplitPaneChanged => ctx.notify(),
             PaneGroupFocusEvent::FocusedPaneMaximizedChanged => ctx.notify(),
+            PaneGroupFocusEvent::RightFileDrawerChanged => ctx.notify(),
         }
     }
 
@@ -6101,6 +6105,25 @@ impl PaneGroup {
         self.focus_state.update(ctx, |focus_state, ctx| {
             focus_state.set_in_split_pane(in_split_pane, ctx);
         });
+    }
+
+    pub fn set_has_right_file_drawer(&mut self, has_drawer: bool, ctx: &mut ViewContext<Self>) {
+        self.focus_state.update(ctx, |focus_state, ctx| {
+            focus_state.set_has_right_file_drawer(has_drawer, ctx);
+        });
+    }
+
+    pub fn sole_visible_pane_id(&self) -> Option<PaneId> {
+        let visible = self.panes.visible_pane_ids();
+        if visible.len() == 1 {
+            Some(visible[0])
+        } else {
+            None
+        }
+    }
+
+    pub fn has_terminal_pane(&self, ctx: &AppContext) -> bool {
+        !self.visible_terminal_views(ctx).is_empty()
     }
 
     // Instantiate the terminal view with the given parameters. Note that the active

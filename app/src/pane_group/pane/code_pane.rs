@@ -156,6 +156,7 @@ impl PaneContent for CodePane {
                 }
                 #[cfg(target_family = "wasm")]
                 CodeViewEvent::OpenLspLogs { .. } => {}
+                CodeViewEvent::UnsavedStateChanged => {}
             },
         );
 

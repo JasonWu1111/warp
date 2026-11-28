@@ -201,6 +201,7 @@ impl<P: BackingView> PaneHeader<P> {
             |_me, _, event, ctx| match event {
                 PaneGroupFocusEvent::InSplitPaneChanged
                 | PaneGroupFocusEvent::FocusedPaneMaximizedChanged
+                | PaneGroupFocusEvent::RightFileDrawerChanged
                 | PaneGroupFocusEvent::FocusChanged { .. } => ctx.notify(),
                 PaneGroupFocusEvent::ActiveSessionChanged { .. } => {}
             },
@@ -491,7 +492,7 @@ impl<P: BackingView> PaneHeader<P> {
             && self
                 .focus_handle
                 .as_ref()
-                .is_some_and(|h| h.is_in_split_pane(app));
+                .is_some_and(|h| h.can_show_close_button(app));
         let can_show_overflow = should_display_overflow_menu_button;
         let should_show_close = should_show_on_header && can_show_close;
         let should_show_overflow = should_show_on_header && can_show_overflow;

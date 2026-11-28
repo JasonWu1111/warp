@@ -465,7 +465,7 @@ impl TerminalView {
         let show_close_button = self
             .focus_handle
             .as_ref()
-            .is_some_and(|h| h.is_in_split_pane(app));
+            .is_some_and(|h| h.can_show_close_button(app));
         right_row.add_child(
             render_pane_header_buttons::<TerminalAction, TerminalAction>(
                 header_ctx,
@@ -732,8 +732,13 @@ impl BackingView for TerminalView {
             .is_sharer_or_viewer();
         let is_fullscreen_agent_view = FeatureFlag::AgentView.is_enabled()
             && self.agent_view_controller.as_ref(app).is_fullscreen();
+        let has_right_file_drawer = self
+            .focus_handle
+            .as_ref()
+            .is_some_and(|h| h.has_right_file_drawer(app));
         is_shared
             || is_fullscreen_agent_view
+            || has_right_file_drawer
             || FeatureFlag::ContextWindowUsageV2.is_enabled()
                 && self.split_pane_state(app).is_in_split_pane()
     }

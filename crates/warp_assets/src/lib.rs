@@ -24,3 +24,13 @@ impl AssetProvider for Assets {
             .ok_or_else(|| anyhow!("no asset exists at path {}", path))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embeds_file_search_icon() {
+        assert!(Assets.get("bundled/svg/file-search.svg").is_ok());
+    }
+}

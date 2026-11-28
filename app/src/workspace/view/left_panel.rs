@@ -60,20 +60,23 @@ use crate::workspace::WorkspaceAction;
 use crate::workspace::view::conversation_list::view::{
     ConversationListView, Event as ConversationListViewEvent,
 };
+use crate::workspace::view::file_search::view::{Event as FileSearchViewEvent, FileSearchView};
 use crate::workspace::view::global_search::view::{
     Event as GlobalSearchViewEvent, GlobalSearchEntryFocus, GlobalSearchView,
 };
 use crate::workspace::view::{
-    LEFT_PANEL_AGENT_CONVERSATIONS_BINDING_NAME, LEFT_PANEL_GLOBAL_SEARCH_BINDING_NAME,
-    LEFT_PANEL_PROJECT_EXPLORER_BINDING_NAME, LEFT_PANEL_WARP_DRIVE_BINDING_NAME,
-    OPEN_GLOBAL_SEARCH_BINDING_NAME, TOGGLE_CONVERSATION_LIST_VIEW_BINDING_NAME,
-    TOGGLE_PROJECT_EXPLORER_BINDING_NAME, TOGGLE_WARP_DRIVE_BINDING_NAME,
+    LEFT_PANEL_AGENT_CONVERSATIONS_BINDING_NAME, LEFT_PANEL_FILE_SEARCH_BINDING_NAME,
+    LEFT_PANEL_GLOBAL_SEARCH_BINDING_NAME, LEFT_PANEL_PROJECT_EXPLORER_BINDING_NAME,
+    LEFT_PANEL_WARP_DRIVE_BINDING_NAME, OPEN_GLOBAL_SEARCH_BINDING_NAME,
+    TOGGLE_CONVERSATION_LIST_VIEW_BINDING_NAME, TOGGLE_PROJECT_EXPLORER_BINDING_NAME,
+    TOGGLE_WARP_DRIVE_BINDING_NAME,
 };
 use crate::workspaces::user_workspaces::UserWorkspaces;
 
 #[derive(Default)]
 struct MouseStateHandles {
     project_explorer_button: MouseStateHandle,
+    file_search_button: MouseStateHandle,
     conversation_list_view_button: MouseStateHandle,
     global_search_button: MouseStateHandle,
     warp_drive_button: MouseStateHandle,
@@ -83,6 +86,7 @@ struct MouseStateHandles {
 #[derive(Clone, Debug)]
 pub enum LeftPanelAction {
     ProjectExplorer,
+    FileSearch,
     GlobalSearch { entry_focus: GlobalSearchEntryFocus },
     WarpDrive,
     ConversationListView,
@@ -99,9 +103,9 @@ pub(crate) enum ToolPanelAvailability {
 impl ToolPanelView {
     fn availability(self, app: &AppContext) -> ToolPanelAvailability {
         match self {
-            ToolPanelView::ProjectExplorer | ToolPanelView::GlobalSearch { .. } => {
-                ToolPanelAvailability::Available
-            }
+            ToolPanelView::ProjectExplorer
+            | ToolPanelView::FileSearch
+            | ToolPanelView::GlobalSearch { .. } => ToolPanelAvailability::Available,
             ToolPanelView::WarpDrive => {
                 if WarpDriveSettings::is_warp_drive_available(app) {
                     ToolPanelAvailability::Available
@@ -148,6 +152,7 @@ pub enum LeftPanelEvent {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolPanelView {
     ProjectExplorer,
+    FileSearch,
     GlobalSearch { entry_focus: GlobalSearchEntryFocus },
     WarpDrive,
     ConversationListView,
@@ -269,12 +274,15 @@ impl LeftPanelView {
             ),
             (
                 ToolPanelView::ProjectExplorer
+                | ToolPanelView::FileSearch
                 | ToolPanelView::GlobalSearch { .. }
                 | ToolPanelView::WarpDrive,
                 ToolPanelAvailability::RequiresAi,
             )
             | (
-                ToolPanelView::ProjectExplorer | ToolPanelView::GlobalSearch { .. },
+                ToolPanelView::ProjectExplorer
+                | ToolPanelView::FileSearch
+                | ToolPanelView::GlobalSearch { .. },
                 ToolPanelAvailability::RequiresAccount,
             )
             | (_, ToolPanelAvailability::Available) => {
@@ -375,7 +383,10 @@ impl LeftPanelView {
             }
         });
 
-        let active_view = views.first().copied().unwrap_or(ToolPanelView::WarpDrive);
+        let active_view = views
+            .first()
+            .copied()
+            .unwrap_or(ToolPanelView::ProjectExplorer);
         let toolbelt_buttons = views
             .iter()
             .map(|view| Self::create_toolbelt_button_config(view, ctx))
@@ -431,12 +442,17 @@ impl LeftPanelView {
                     })
                     .collect();
 
-                // Update GlobalSearchView root directories (local + remote).
+                // Update GlobalSearchView and FileSearchView root directories.
                 let all_directories: Vec<LocalOrRemotePath> =
                     directories.iter().map(|d| d.path.clone()).collect();
                 let global_search_view =
                     me.get_or_create_global_search_view_for_pane_group(active_pane_group.id(), ctx);
                 global_search_view.update(ctx, |view, view_ctx| {
+                    view.set_root_directories(all_directories.clone(), view_ctx);
+                });
+                let file_search_view =
+                    me.get_or_create_file_search_view_for_pane_group(active_pane_group.id(), ctx);
+                file_search_view.update(ctx, |view, view_ctx| {
                     view.set_root_directories(all_directories, view_ctx);
                 });
 
@@ -560,6 +576,19 @@ impl LeftPanelView {
                     tooltip_keybinding_names,
                 }
             }
+            ToolPanelView::FileSearch => {
+                let tooltip_keybinding_names = vec![LEFT_PANEL_FILE_SEARCH_BINDING_NAME];
+
+                ToolbeltButtonConfig {
+                    icon: Icon::FileSearch,
+                    active_icon: None,
+                    tooltip_text: "Find files".to_string(),
+                    action: LeftPanelAction::FileSearch,
+                    render_with_active_state: false,
+                    tooltip_keybinding: toolbelt_tooltip_keybinding(&tooltip_keybinding_names, ctx),
+                    tooltip_keybinding_names,
+                }
+            }
             ToolPanelView::GlobalSearch { .. } => {
                 let tooltip_keybinding_names = vec![
                     LEFT_PANEL_GLOBAL_SEARCH_BINDING_NAME,
@@ -639,6 +668,32 @@ impl LeftPanelView {
         global_search_view
     }
 
+    fn get_or_create_file_search_view_for_pane_group(
+        &mut self,
+        pane_group_id: warpui::EntityId,
+        ctx: &mut ViewContext<Self>,
+    ) -> ViewHandle<FileSearchView> {
+        if let Some(view) = self
+            .working_directories_model
+            .as_ref(ctx)
+            .get_file_search_view(pane_group_id)
+        {
+            return view;
+        }
+
+        let file_search_view = ctx.add_typed_action_view(FileSearchView::new);
+
+        ctx.subscribe_to_view(&file_search_view, |me, _, event, ctx| {
+            me.handle_file_search_event(event, ctx);
+        });
+
+        self.working_directories_model.update(ctx, |model, _ctx| {
+            model.store_file_search_view(pane_group_id, file_search_view.clone());
+        });
+
+        file_search_view
+    }
+
     fn get_or_create_file_tree_view_for_pane_group(
         &mut self,
         pane_group_id: warpui::EntityId,
@@ -678,6 +733,17 @@ impl LeftPanelView {
         self.working_directories_model
             .as_ref(app)
             .get_global_search_view(pane_group_id)
+    }
+
+    pub fn active_file_search_view(&self, app: &AppContext) -> Option<ViewHandle<FileSearchView>> {
+        let pane_group_id = self
+            .active_pane_group
+            .as_ref()
+            .and_then(|pane_group| pane_group.upgrade(app))
+            .map(|pane_group| pane_group.id())?;
+        self.working_directories_model
+            .as_ref(app)
+            .get_file_search_view(pane_group_id)
     }
 
     fn active_file_tree_view(&self, app: &AppContext) -> Option<ViewHandle<FileTreeView>> {
@@ -780,12 +846,17 @@ impl LeftPanelView {
             })
             .collect();
 
-        // Update GlobalSearchView root directories (local + remote).
+        // Update GlobalSearchView and FileSearchView root directories.
         let all_directories: Vec<LocalOrRemotePath> =
             active_directories.iter().map(|d| d.path.clone()).collect();
         let global_search_view =
             self.get_or_create_global_search_view_for_pane_group(pane_group_id, ctx);
         global_search_view.update(ctx, |view, view_ctx| {
+            view.set_root_directories(all_directories.clone(), view_ctx);
+        });
+        let file_search_view =
+            self.get_or_create_file_search_view_for_pane_group(pane_group_id, ctx);
+        file_search_view.update(ctx, |view, view_ctx| {
             view.set_root_directories(all_directories, view_ctx);
         });
 
@@ -832,6 +903,12 @@ impl LeftPanelView {
                 view.set_enablement_state(enablement, view_ctx);
             });
         }
+
+        if let Some(file_search_view) = self.active_file_search_view(ctx) {
+            file_search_view.update(ctx, |view, view_ctx| {
+                view.set_enablement_state(enablement, view_ctx);
+            });
+        }
     }
 
     pub fn focus_active_view_on_entry(&mut self, ctx: &mut ViewContext<Self>) {
@@ -846,6 +923,13 @@ impl LeftPanelView {
                         view.on_left_panel_focused(ctx);
                     });
                     ctx.focus(&file_tree_view);
+                }
+            }
+            ToolPanelView::FileSearch => {
+                if let Some(file_search_view) = self.active_file_search_view(ctx) {
+                    file_search_view.update(ctx, |view, ctx| {
+                        view.on_left_panel_focused(ctx);
+                    });
                 }
             }
             ToolPanelView::GlobalSearch { entry_focus } => {
@@ -872,6 +956,51 @@ impl LeftPanelView {
             ToolPanelView::ConversationListView => {
                 self.conversation_list_view.update(ctx, |view, ctx| {
                     view.on_left_panel_focused(ctx);
+                });
+            }
+        }
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    fn handle_file_search_event(
+        &mut self,
+        _event: &FileSearchViewEvent,
+        _ctx: &mut ViewContext<Self>,
+    ) {
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn handle_file_search_event(
+        &mut self,
+        event: &FileSearchViewEvent,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        match event {
+            FileSearchViewEvent::OpenFile { location, line_col } => {
+                let settings = EditorSettings::as_ref(ctx);
+                let target = match location {
+                    LocalOrRemotePath::Local(path) => resolve_file_target_with_editor_choice(
+                        path,
+                        *settings.open_code_panels_file_editor,
+                        *settings.prefer_markdown_viewer,
+                        *settings.open_file_layout,
+                        None,
+                    ),
+                    LocalOrRemotePath::Remote(remote) => {
+                        let is_markdown =
+                            is_markdown_file(std::path::Path::new(remote.path.as_str()));
+                        if is_markdown && *settings.prefer_markdown_viewer {
+                            FileTarget::MarkdownViewer(EditorLayout::SplitPane)
+                        } else {
+                            FileTarget::CodeEditor(EditorLayout::SplitPane)
+                        }
+                    }
+                };
+
+                ctx.emit(LeftPanelEvent::OpenFileWithTarget {
+                    location: location.clone(),
+                    target,
+                    line_col: *line_col,
                 });
             }
         }
@@ -1033,6 +1162,7 @@ impl LeftPanelView {
                 LeftPanelAction::ProjectExplorer => {
                     self.active_view.get() == ToolPanelView::ProjectExplorer
                 }
+                LeftPanelAction::FileSearch => self.active_view.get() == ToolPanelView::FileSearch,
                 LeftPanelAction::GlobalSearch { .. } => {
                     matches!(self.active_view.get(), ToolPanelView::GlobalSearch { .. })
                 }
@@ -1140,6 +1270,14 @@ impl LeftPanelView {
                         },
                         ctx
                     );
+                }
+            }
+            LeftPanelAction::FileSearch => {
+                active_view_state::set(self, ToolPanelView::FileSearch, ctx);
+                if let Some(file_search_view) = self.active_file_search_view(ctx) {
+                    file_search_view.update(ctx, |view, ctx| {
+                        view.on_left_panel_focused(ctx);
+                    });
                 }
             }
             LeftPanelAction::GlobalSearch { entry_focus } => {
@@ -1287,6 +1425,13 @@ impl View for LeftPanelView {
                         ctx.focus(&view);
                     }
                 }
+                ToolPanelView::FileSearch => {
+                    if let Some(view) = self.active_file_search_view(ctx) {
+                        view.update(ctx, |view, ctx| {
+                            view.on_left_panel_focused(ctx);
+                        });
+                    }
+                }
                 ToolPanelView::GlobalSearch { .. } => {
                     if let Some(view) = self.active_global_search_view(ctx) {
                         ctx.focus(&view);
@@ -1301,15 +1446,6 @@ impl View for LeftPanelView {
     fn render(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
 
-        let mouse_state_handles = vec![
-            self.mouse_state_handles.project_explorer_button.clone(),
-            self.mouse_state_handles
-                .conversation_list_view_button
-                .clone(),
-            self.mouse_state_handles.global_search_button.clone(),
-            self.mouse_state_handles.warp_drive_button.clone(),
-        ];
-
         // If there is only one button in the toolbelt row,
         // there is no need to show it as it's a bit redundant.
         let toolbelt_button_row = if self.toolbelt_buttons.len() > 1 {
@@ -1317,11 +1453,30 @@ impl View for LeftPanelView {
                 Flex::row()
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .with_spacing(4.0)
-                    .with_children(self.toolbelt_buttons.iter().zip(&mouse_state_handles).map(
-                        |(button_config, mouse_state)| {
-                            Self::render_button(button_config, mouse_state.clone(), appearance)
-                        },
-                    ))
+                    .with_children(self.toolbelt_buttons.iter().map(|button_config| {
+                        let mouse_state = match &button_config.action {
+                            LeftPanelAction::ProjectExplorer => {
+                                self.mouse_state_handles.project_explorer_button.clone()
+                            }
+                            LeftPanelAction::FileSearch => {
+                                self.mouse_state_handles.file_search_button.clone()
+                            }
+                            LeftPanelAction::GlobalSearch { .. } => {
+                                self.mouse_state_handles.global_search_button.clone()
+                            }
+                            LeftPanelAction::WarpDrive => {
+                                self.mouse_state_handles.warp_drive_button.clone()
+                            }
+                            LeftPanelAction::ConversationListView => self
+                                .mouse_state_handles
+                                .conversation_list_view_button
+                                .clone(),
+                            LeftPanelAction::SignIn => {
+                                self.mouse_state_handles.sign_in_button.clone()
+                            }
+                        };
+                        Self::render_button(button_config, mouse_state, appearance)
+                    }))
                     .with_main_axis_size(MainAxisSize::Min)
                     .finish(),
             )
@@ -1346,6 +1501,15 @@ impl View for LeftPanelView {
                             .with_padding_left(2.)
                             .with_padding_right(2.)
                             .finish(),
+                    )
+                    .finish(),
+                    _ => Shrinkable::new(1.0, Container::new(Empty::new().finish()).finish())
+                        .finish(),
+                },
+                ToolPanelView::FileSearch => match self.active_file_search_view(app) {
+                    Some(file_search_view) => Shrinkable::new(
+                        1.0,
+                        Container::new(ChildView::new(&file_search_view).finish()).finish(),
                     )
                     .finish(),
                     _ => Shrinkable::new(1.0, Container::new(Empty::new().finish()).finish())

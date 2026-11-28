@@ -79,7 +79,7 @@ use crate::workspace::util::get_context_target_terminal_view;
 use crate::workspace::{ActiveSession, TabBarDropTargetData, ToastStack, WorkspaceAction};
 use crate::{TelemetryEvent, send_telemetry_from_ctx};
 
-type SaveCallback =
+pub type SaveCallback =
     Box<dyn FnOnce(SaveOutcome, &mut CodeView, &mut ViewContext<CodeView>) + Send + Sync + 'static>;
 
 const CLOSE_BUTTON_WIDTH: f32 = 24.;
@@ -205,6 +205,7 @@ pub enum CodeViewEvent {
     OpenLspLogs {
         log_path: PathBuf,
     },
+    UnsavedStateChanged,
 }
 
 #[derive(Default, Clone)]
@@ -551,6 +552,7 @@ impl CodeView {
                 if !*auto_saved {
                     CodeView::display_save_success(ctx.window_id(), ctx);
                 }
+                ctx.emit(CodeViewEvent::UnsavedStateChanged);
                 ctx.notify();
             }
             LocalCodeEditorEvent::FailedToSave { error: err } => {
@@ -568,7 +570,9 @@ impl CodeView {
                 });
             }
             LocalCodeEditorEvent::DiffStatusUpdated => (),
-            LocalCodeEditorEvent::UserEdited => (),
+            LocalCodeEditorEvent::UserEdited => {
+                ctx.emit(CodeViewEvent::UnsavedStateChanged);
+            }
             LocalCodeEditorEvent::VimMinimizeRequested => (),
             LocalCodeEditorEvent::ViewportUpdated => (),
             LocalCodeEditorEvent::LayoutInvalidated => (),
@@ -672,6 +676,10 @@ impl CodeView {
         self.pane_configuration.clone()
     }
 
+    pub fn markdown_mode_segmented_control(&self) -> Option<&ViewHandle<MarkdownToggleView>> {
+        self.markdown_mode_segmented_control.as_ref()
+    }
+
     pub fn focus(&self, ctx: &mut ViewContext<Self>) {
         if let Some(tab) = self.tab_at(self.active_tab_index) {
             ctx.focus(&tab.editor_view);
@@ -767,6 +775,28 @@ impl CodeView {
             .position(|tab| tab.location.as_ref() == Some(location))?;
         self.set_active_tab_index(existing_index, ctx);
         Some(existing_index)
+    }
+
+    pub fn jump_to_line_col(&self, line_col: LineAndColumnArg, ctx: &mut ViewContext<Self>) {
+        self.jump_to_line_col_in_active_tab(line_col, ctx);
+    }
+
+    pub fn save_active_tab_with_callback(
+        &mut self,
+        callback: SaveCallback,
+        ctx: &mut ViewContext<Self>,
+    ) -> SaveStatus {
+        self.save_local(self.active_tab_index, Some(callback), ctx)
+    }
+
+    pub fn discard_active_tab_unsaved_changes(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "local_fs")]
+        if let Some(path) = self.local_path(ctx) {
+            GlobalBufferModel::handle(ctx).update(ctx, |global_buffer, ctx| {
+                global_buffer.discard_unsaved_changes(&path, ctx);
+            });
+        }
+        self.cleanup_all_tabs(ctx);
     }
 
     fn jump_to_line_col_in_active_tab(

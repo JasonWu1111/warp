@@ -12,6 +12,7 @@ pub struct PaneGroupFocusState {
     active_session_id: Option<TerminalPaneId>,
     in_split_pane: bool,
     is_focused_pane_maximized: bool,
+    has_right_file_drawer: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +27,7 @@ pub enum PaneGroupFocusEvent {
     },
     InSplitPaneChanged,
     FocusedPaneMaximizedChanged,
+    RightFileDrawerChanged,
 }
 
 impl Entity for PaneGroupFocusState {
@@ -43,6 +45,7 @@ impl PaneGroupFocusState {
             active_session_id,
             in_split_pane,
             is_focused_pane_maximized: false,
+            has_right_file_drawer: false,
         }
     }
 
@@ -69,6 +72,11 @@ impl PaneGroupFocusState {
     /// Returns true if the focused pane is maximized.
     pub fn is_focused_pane_maximized(&self) -> bool {
         self.is_focused_pane_maximized
+    }
+
+    /// Returns true if the right drawer is open with a file for this pane group.
+    pub fn has_right_file_drawer(&self) -> bool {
+        self.has_right_file_drawer
     }
 
     /// Computes the split pane state for a given pane based on current focus state.
@@ -139,6 +147,18 @@ impl PaneGroupFocusState {
         }
     }
 
+    /// Sets whether the right drawer is open with a file for this pane group.
+    pub(super) fn set_has_right_file_drawer(
+        &mut self,
+        has_right_file_drawer: bool,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.has_right_file_drawer != has_right_file_drawer {
+            self.has_right_file_drawer = has_right_file_drawer;
+            ctx.emit(PaneGroupFocusEvent::RightFileDrawerChanged);
+        }
+    }
+
     /// Toggles whether the focused pane is maximized.
     pub(super) fn toggle_focused_pane_maximized(&mut self, ctx: &mut ModelContext<Self>) {
         self.is_focused_pane_maximized = !self.is_focused_pane_maximized;
@@ -187,6 +207,16 @@ impl PaneFocusHandle {
         self.split_pane_state(app).is_in_split_pane()
     }
 
+    /// True if the right drawer is open with a file for this pane group.
+    pub fn has_right_file_drawer(&self, app: &AppContext) -> bool {
+        self.focus_state.as_ref(app).has_right_file_drawer()
+    }
+
+    /// True if this pane can display a close button in its header.
+    pub fn can_show_close_button(&self, app: &AppContext) -> bool {
+        self.is_in_split_pane(app) || self.has_right_file_drawer(app)
+    }
+
     /// True if this pane is focused.
     pub fn is_focused(&self, app: &AppContext) -> bool {
         self.split_pane_state(app).is_focused()
@@ -233,6 +263,21 @@ impl PaneFocusHandle {
             },
             PaneGroupFocusEvent::InSplitPaneChanged => true,
             PaneGroupFocusEvent::FocusedPaneMaximizedChanged => true,
+            PaneGroupFocusEvent::RightFileDrawerChanged => true,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pane_group::pane::TerminalPaneId;
+
+    #[test]
+    fn right_file_drawer_flag_tracks_state() {
+        let pane_id = PaneId::from(TerminalPaneId::dummy_terminal_pane_id());
+        let state = PaneGroupFocusState::new(pane_id, None, false);
+        assert!(!state.is_in_split_pane());
+        assert!(!state.has_right_file_drawer());
     }
 }

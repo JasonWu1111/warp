@@ -308,6 +308,7 @@ pub enum WorkspaceAction {
     JoinSlack,
     ViewUserDocs,
     ViewLatestChangelog,
+    CloseTerminalForFileDrawer,
     ViewPrivacyPolicy,
     SendFeedback,
     /// Open the log directory in the system file explorer with the current log file selected.
@@ -701,6 +702,7 @@ pub enum WorkspaceAction {
     NavigateNextPaneOrPanel,
     ToggleProjectExplorer,
     OpenProjectExplorer,
+    ToggleFileSearch,
     ToggleGlobalSearch,
     ToggleHiddenFiles,
     OpenGlobalSearch,
@@ -1173,6 +1175,7 @@ impl WorkspaceAction {
             | NavigateNextPaneOrPanel
             | ToggleProjectExplorer
             | OpenProjectExplorer
+            | ToggleFileSearch
             | ToggleGlobalSearch
             | ToggleHiddenFiles
             | OpenGlobalSearch
@@ -1253,6 +1256,7 @@ impl WorkspaceAction {
             #[cfg(feature = "local_fs")]
             FileDeleted { .. } => false, // File deletion doesn't change workspace state
             OpenEnvironmentManagementPane => false,
+            CloseTerminalForFileDrawer => false,
             #[cfg(target_os = "linux")]
             DismissWaylandCrashRecoveryBannerAndOpenLink => false,
             #[cfg(target_family = "wasm")]

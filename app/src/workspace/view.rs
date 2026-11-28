@@ -8,6 +8,7 @@ pub mod conversation_list;
 #[cfg(enable_crash_recovery)]
 mod crash_recovery;
 pub(crate) mod feature_intro_modal;
+pub mod file_search;
 pub(crate) mod free_ai_removal_modal;
 pub mod global_search;
 pub(crate) mod launch_modal;
@@ -543,7 +544,11 @@ use crate::workspace::view::openwarp_launch_modal::{
 use crate::workspace::view::orchestration_launch_modal::{
     OrchestrationLaunchModal, OrchestrationLaunchModalEvent,
 };
-use crate::workspace::view::right_panel::{RightPanelEvent, RightPanelView};
+#[cfg(feature = "local_fs")]
+use crate::workspace::view::right_panel::{DrawerFileRequest, DrawerFileTargetKind};
+use crate::workspace::view::right_panel::{
+    RightDrawerDisplayMode, RightPanelEvent, RightPanelMode, RightPanelView,
+};
 use crate::workspace::{ForkFromExchange, ForkedConversationDestination};
 use crate::workspaces::update_manager::TeamUpdateManager;
 use crate::workspaces::user_workspaces::{ResolvedTeamScope, UserWorkspaces};
@@ -702,6 +707,7 @@ pub(crate) const TOGGLE_TAB_CONFIGS_MENU_BINDING_NAME: &str = "workspace:toggle_
 // Editable left panel toolbelt keybindings.
 pub(crate) const LEFT_PANEL_PROJECT_EXPLORER_BINDING_NAME: &str =
     "workspace:left_panel_project_explorer";
+pub(crate) const LEFT_PANEL_FILE_SEARCH_BINDING_NAME: &str = "workspace:left_panel_file_search";
 pub(crate) const LEFT_PANEL_GLOBAL_SEARCH_BINDING_NAME: &str = "workspace:left_panel_global_search";
 pub(crate) const LEFT_PANEL_WARP_DRIVE_BINDING_NAME: &str = "workspace:left_panel_warp_drive";
 pub(crate) const LEFT_PANEL_AGENT_CONVERSATIONS_BINDING_NAME: &str =
@@ -1200,6 +1206,7 @@ pub struct Workspace {
     left_panel_view: ViewHandle<LeftPanelView>,
     left_panel_views: Vec<ToolPanelView>,
     right_panel_view: ViewHandle<RightPanelView>,
+    close_terminal_overlay_button_mouse_state: MouseStateHandle,
     working_directories_model: ModelHandle<pane_group::WorkingDirectoriesModel>,
     agent_management_view: ViewHandle<AgentManagementView>,
     notification_mailbox_view: Option<ViewHandle<NotificationMailboxView>>,
@@ -3547,6 +3554,7 @@ impl Workspace {
             left_panel_view,
             left_panel_views,
             right_panel_view,
+            close_terminal_overlay_button_mouse_state: Default::default(),
             working_directories_model,
             shown_staging_banner_count: 0,
 
@@ -4388,11 +4396,24 @@ impl Workspace {
             // Restore which panel tab was active
             let active_view = match left_panel_snapshot.left_panel_displayed_tab {
                 LeftPanelDisplayedTab::FileTree => ToolPanelView::ProjectExplorer,
+                LeftPanelDisplayedTab::FileSearch => ToolPanelView::FileSearch,
                 LeftPanelDisplayedTab::GlobalSearch => ToolPanelView::GlobalSearch {
                     entry_focus: GlobalSearchEntryFocus::Results,
                 },
-                LeftPanelDisplayedTab::WarpDrive => ToolPanelView::WarpDrive,
-                LeftPanelDisplayedTab::ConversationListView => ToolPanelView::ConversationListView,
+                LeftPanelDisplayedTab::WarpDrive => {
+                    if ChannelState::is_local_only() {
+                        ToolPanelView::ProjectExplorer
+                    } else {
+                        ToolPanelView::WarpDrive
+                    }
+                }
+                LeftPanelDisplayedTab::ConversationListView => {
+                    if ChannelState::is_local_only() {
+                        ToolPanelView::ProjectExplorer
+                    } else {
+                        ToolPanelView::ConversationListView
+                    }
+                }
             };
             lp.restore_active_view_from_snapshot(active_view, ctx);
             lp.set_active_pane_group(pane_group.clone(), &self.working_directories_model, ctx);
@@ -5637,11 +5658,12 @@ impl Workspace {
         });
         self.right_panel_view.update(ctx, |right_pane, ctx| {
             right_pane.set_active_pane_group(
-                right_active_pane_group,
+                right_active_pane_group.clone(),
                 &working_directories_model,
                 ctx,
             );
         });
+        self.sync_right_file_drawer_flag(&right_active_pane_group, ctx);
 
         let pane_group = self.active_tab_pane_group();
         let focused_terminal_view_id = self
@@ -6808,6 +6830,23 @@ impl Workspace {
         match event {
             RightPanelEvent::ToggleMaximize => {
                 self.toggle_right_panel_maximized(ctx);
+            }
+            RightPanelEvent::ToggleDisplayMode => {
+                let pane_group = self.active_tab_pane_group().clone();
+                self.sync_right_file_drawer_flag(&pane_group, ctx);
+                ctx.notify();
+            }
+            RightPanelEvent::ClosePanel => {
+                let pane_group = self.active_tab_pane_group().clone();
+                self.close_right_panel(&pane_group, ctx);
+            }
+            RightPanelEvent::ModeChanged(mode) => {
+                let pane_group = self.active_tab_pane_group().clone();
+                pane_group.update(ctx, |pg, _| {
+                    pg.right_panel_mode = mode;
+                });
+                self.sync_right_file_drawer_flag(&pane_group, ctx);
+                ctx.notify();
             }
             RightPanelEvent::OpenFileWithTarget {
                 path,
@@ -8882,6 +8921,20 @@ impl Workspace {
         code_source: Option<CodeSource>,
         ctx: &mut ViewContext<Self>,
     ) {
+        if self.should_open_file_in_right_drawer(layout, ctx) {
+            self.open_file_in_right_drawer(
+                DrawerFileRequest {
+                    location: path,
+                    kind: DrawerFileTargetKind::Markdown {
+                        session,
+                        code_source,
+                    },
+                },
+                ctx,
+            );
+            return;
+        }
+
         let existing_file_pane = {
             let pane_group = self.active_tab_pane_group();
             pane_group
@@ -8987,6 +9040,21 @@ impl Workspace {
             },
             ctx
         );
+
+        if additional_paths.is_empty()
+            && !matches!(source, CodeSource::AIAction { .. })
+            && self.should_open_file_in_right_drawer(layout, ctx)
+            && let Some(location) = source.location()
+        {
+            self.open_file_in_right_drawer(
+                DrawerFileRequest {
+                    location,
+                    kind: DrawerFileTargetKind::Code { source, line_col },
+                },
+                ctx,
+            );
+            return;
+        }
 
         let grouping_on = FeatureFlag::TabbedEditorView.is_enabled()
             && *EditorSettings::as_ref(ctx)
@@ -9808,6 +9876,150 @@ impl Workspace {
         }
     }
 
+    fn sync_right_file_drawer_flag(
+        &self,
+        pane_group: &ViewHandle<PaneGroup>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let display_mode = self.right_panel_view.as_ref(ctx).display_mode();
+        let has_docked_file_drawer = {
+            let pg = pane_group.as_ref(ctx);
+            pg.right_panel_open
+                && pg.right_panel_mode == RightPanelMode::FileViewer
+                && !pg.is_right_panel_maximized
+                && display_mode == RightDrawerDisplayMode::Docked
+        };
+        pane_group.update(ctx, |pg, ctx| {
+            pg.set_has_right_file_drawer(has_docked_file_drawer, ctx);
+        });
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn should_open_file_in_right_drawer(&self, layout: EditorLayout, ctx: &AppContext) -> bool {
+        matches!(layout, EditorLayout::SplitPane)
+            && self
+                .active_tab_pane_group()
+                .as_ref(ctx)
+                .has_terminal_pane(ctx)
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn ensure_right_panel_default_width(
+        &self,
+        pane_group: &ViewHandle<PaneGroup>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let window_id = ctx.window_id();
+        let resizable_data = ResizableData::handle(ctx);
+        if let Some(handle) = resizable_data
+            .as_ref(ctx)
+            .get_handle(window_id, ModalType::RightPanelWidth)
+            && let Ok(mut state) = handle.lock()
+        {
+            let current_width = state.size();
+            if current_width == DEFAULT_RIGHT_PANEL_WIDTH {
+                let has_horizontal_split =
+                    pane_group.read(ctx, |pane_group, _| pane_group.has_horizontal_split());
+                let (_left_width, right_width) =
+                    compute_default_panel_widths(ctx, window_id, has_horizontal_split);
+                state.set_size(right_width);
+            }
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn open_file_in_right_drawer(
+        &mut self,
+        request: DrawerFileRequest,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let pane_group = self.active_tab_pane_group().clone();
+        let pane_group_id = pane_group.id();
+        let is_maximized = pane_group.update(ctx, |pg, _| {
+            pg.right_panel_open = true;
+            pg.right_panel_mode = RightPanelMode::FileViewer;
+            pg.is_right_panel_maximized
+        });
+
+        self.ensure_right_panel_default_width(&pane_group, ctx);
+
+        self.right_panel_view.update(ctx, |rp, ctx| {
+            rp.set_maximized(is_maximized, ctx);
+            rp.open_file_in_drawer(pane_group_id, request, ctx);
+        });
+        self.sync_right_file_drawer_flag(&pane_group, ctx);
+        ctx.notify();
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn try_promote_right_drawer_file(
+        &mut self,
+        pane_group: &ViewHandle<PaneGroup>,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let is_file_drawer_open = {
+            let pg = pane_group.as_ref(ctx);
+            pg.right_panel_open && pg.right_panel_mode == RightPanelMode::FileViewer
+        };
+        if !is_file_drawer_open {
+            return false;
+        }
+
+        let pane_group_id = pane_group.id();
+        let Some(request) = self
+            .right_panel_view
+            .as_ref(ctx)
+            .peek_drawer_file_for_promotion(pane_group_id)
+        else {
+            return false;
+        };
+        let Some(closing_pane_id) = pane_group.as_ref(ctx).sole_visible_pane_id() else {
+            return false;
+        };
+
+        // Add the promoted pane before clearing the drawer so GlobalBufferModel retains
+        // the live buffer and any unsaved edits across the transition.
+        match request.kind {
+            DrawerFileTargetKind::Code { source, line_col } => {
+                let pane = CodePane::new(source, line_col, ctx);
+                pane_group.update(ctx, |pg, ctx| {
+                    pg.add_pane_with_direction(Direction::Right, pane, true, ctx);
+                });
+            }
+            DrawerFileTargetKind::Markdown {
+                session,
+                code_source,
+            } => {
+                let pane = FilePane::new(Some(request.location), session, code_source, ctx);
+                pane_group.update(ctx, |pg, ctx| {
+                    pg.add_pane_with_direction(Direction::Right, pane, true, ctx);
+                });
+            }
+        }
+
+        self.right_panel_view.update(ctx, |rp, ctx| {
+            rp.clear_drawer_file(pane_group_id, ctx);
+        });
+        pane_group.update(ctx, |pg, ctx| {
+            pg.right_panel_open = false;
+            pg.is_right_panel_maximized = false;
+            pg.right_panel_mode = RightPanelMode::CodeReview;
+            pg.set_has_right_file_drawer(false, ctx);
+            pg.close_pane(closing_pane_id, ctx);
+        });
+        ctx.notify();
+        true
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    fn try_promote_right_drawer_file(
+        &mut self,
+        _pane_group: &ViewHandle<PaneGroup>,
+        _ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        false
+    }
+
     fn update_right_panel_open_state(
         &mut self,
         #[cfg_attr(target_family = "wasm", allow(unused_variables))]
@@ -9816,9 +10028,14 @@ impl Workspace {
     ) {
         let should_open = panel_update_params.target_open_state;
         let should_close = !panel_update_params.target_open_state;
+        let pane_group_id = panel_update_params.pane_group.id();
 
         let new_is_maximized = panel_update_params.pane_group.update(ctx, |pane_group, _| {
             pane_group.right_panel_open = should_open;
+            pane_group.right_panel_mode = RightPanelMode::CodeReview;
+            if should_close {
+                pane_group.is_right_panel_maximized = false;
+            }
             pane_group.is_right_panel_maximized
         });
 
@@ -9826,35 +10043,17 @@ impl Workspace {
             view.set_maximized(new_is_maximized, ctx);
             if should_close {
                 view.close_code_review(ctx);
+                #[cfg(feature = "local_fs")]
+                view.clear_drawer_file(pane_group_id, ctx);
             }
         });
+
+        self.sync_right_file_drawer_flag(panel_update_params.pane_group, ctx);
 
         if should_open {
             #[cfg(feature = "local_fs")]
             {
-                let window_id = ctx.window_id();
-                let resizable_data = ResizableData::handle(ctx);
-                if let Some(handle) = resizable_data
-                    .as_ref(ctx)
-                    .get_handle(window_id, ModalType::RightPanelWidth)
-                    && let Ok(mut state) = handle.lock()
-                {
-                    // Get the current width from ResizableData - this reflects the most recent tab's width
-                    let current_width = state.size();
-
-                    // Only recompute default if the current width is at the default value
-                    // This preserves the width from the most recent tab
-                    if current_width == DEFAULT_RIGHT_PANEL_WIDTH {
-                        let has_horizontal_split = panel_update_params
-                            .pane_group
-                            .read(ctx, |pane_group, _| pane_group.has_horizontal_split());
-                        let (_left_width, right_width) =
-                            compute_default_panel_widths(ctx, window_id, has_horizontal_split);
-                        state.set_size(right_width);
-                    }
-                    // If current_width is not the default, it means we have a width from a previous tab,
-                    // so we don't need to do anything - the width is already preserved
-                }
+                self.ensure_right_panel_default_width(panel_update_params.pane_group, ctx);
                 send_telemetry_from_ctx!(
                     CodeReviewTelemetryEvent::PaneOpened {
                         is_local: panel_update_params
@@ -9881,8 +10080,9 @@ impl Workspace {
         pane_group_handle: &ViewHandle<PaneGroup>,
         ctx: &mut ViewContext<Self>,
     ) {
-        let target_open_state =
-            pane_group_handle.read(ctx, |pane_group, _| !pane_group.right_panel_open);
+        let (is_open, current_mode) =
+            pane_group_handle.read(ctx, |pg, _| (pg.right_panel_open, pg.right_panel_mode));
+        let target_open_state = !is_open || current_mode == RightPanelMode::FileViewer;
 
         // Read repo_path and preferred session from pane group (immutable context).
         let read_result = pane_group_handle.read(ctx, |pane_group, ctx| {
@@ -9907,6 +10107,37 @@ impl Workspace {
             },
         );
 
+        #[cfg(feature = "local_fs")]
+        if is_open && current_mode == RightPanelMode::FileViewer {
+            if let Some(context) = context.as_ref() {
+                let switched = self.right_panel_view.update(ctx, |rp, ctx| {
+                    rp.request_open_code_review(
+                        context.repo_path.clone(),
+                        context.diff_state_model.clone(),
+                        ctx,
+                    )
+                });
+                if switched {
+                    pane_group_handle.update(ctx, |pg, _| {
+                        pg.right_panel_mode = RightPanelMode::CodeReview;
+                    });
+                    self.sync_right_file_drawer_flag(pane_group_handle, ctx);
+                    ctx.notify();
+                }
+                return;
+            }
+            if self
+                .right_panel_view
+                .as_ref(ctx)
+                .has_unsaved_drawer_changes(pane_group_handle.id(), ctx)
+            {
+                self.right_panel_view.update(ctx, |rp, ctx| {
+                    rp.request_close_panel(ctx);
+                });
+                return;
+            }
+        }
+
         self.update_right_panel_open_state(
             RightPanelUpdateParams {
                 pane_group: pane_group_handle,
@@ -9928,7 +10159,31 @@ impl Workspace {
         cli_agent: Option<crate::terminal::CLIAgent>,
         ctx: &mut ViewContext<Self>,
     ) {
-        if pane_group_handle.as_ref(ctx).right_panel_open {
+        let (is_open, current_mode) =
+            pane_group_handle.read(ctx, |pg, _| (pg.right_panel_open, pg.right_panel_mode));
+        if is_open {
+            if current_mode == RightPanelMode::FileViewer {
+                let switched = self.right_panel_view.update(ctx, |rp, ctx| {
+                    rp.request_open_code_review(
+                        context.repo_path.clone(),
+                        context.diff_state_model.clone(),
+                        ctx,
+                    )
+                });
+                if switched {
+                    pane_group_handle.update(ctx, |pg, _| {
+                        pg.right_panel_mode = RightPanelMode::CodeReview;
+                    });
+                    self.sync_right_file_drawer_flag(pane_group_handle, ctx);
+                    if let Some(repo_path) = &context.repo_path {
+                        self.right_panel_view.update(ctx, |right_panel, ctx| {
+                            right_panel.update_selected_repo(repo_path.clone(), ctx);
+                        });
+                    }
+                    ctx.notify();
+                }
+                return;
+            }
             if let Some(repo_path) = &context.repo_path {
                 self.right_panel_view.update(ctx, |right_panel, ctx| {
                     right_panel.update_selected_repo(repo_path.clone(), ctx);
@@ -9993,9 +10248,10 @@ impl Workspace {
         self.right_panel_view.update(ctx, |view, ctx| {
             view.set_maximized(is_maximized, ctx);
             if is_maximized {
-                view.focus_active_code_review_view(ctx);
+                view.focus_active_content(ctx);
             }
         });
+        self.sync_right_file_drawer_flag(&pane_group, ctx);
         if !is_maximized {
             self.focus_active_tab(ctx);
         }
@@ -12526,6 +12782,12 @@ impl Workspace {
 
         // Telemetry whenever tabs actually closed, not when confirmation dialog comes up.
         if tabs_closed {
+            #[cfg(feature = "local_fs")]
+            if let Some(closed_id) = closed_tab_id {
+                self.right_panel_view.update(ctx, |rp, ctx| {
+                    rp.clear_drawer_file(closed_id, ctx);
+                });
+            }
             if closed_tab_id.is_some() && closed_tab_id == self.feature_intro_tab_pane_group_id {
                 // The pinned tab is gone; drop the intro so it does not reappear
                 // on a different tab.
@@ -16337,6 +16599,10 @@ impl Workspace {
                 }
             }
             pane_group::Event::Exited { add_to_undo_stack } => {
+                if self.try_promote_right_drawer_file(&pane_group, ctx) {
+                    return;
+                }
+
                 let tab = self.tabs.iter().position(|t| {
                     t.pane_group.id() == pane_group.id()
                         && t.pane_group.window_id(ctx) == pane_group.window_id(ctx)
@@ -20818,6 +21084,7 @@ impl Workspace {
                         .unwrap_or(ToolPanelView::WarpDrive)
                     {
                         ToolPanelView::ProjectExplorer => "Project explorer",
+                        ToolPanelView::FileSearch => "Find files",
                         ToolPanelView::GlobalSearch { .. } => "Global search",
                         ToolPanelView::WarpDrive => "Warp Drive",
                         ToolPanelView::ConversationListView => "Agent conversations",
@@ -20872,6 +21139,7 @@ impl Workspace {
                 .unwrap_or(ToolPanelView::WarpDrive)
             {
                 ToolPanelView::ProjectExplorer => "Project explorer",
+                ToolPanelView::FileSearch => "Find files",
                 ToolPanelView::GlobalSearch { .. } => "Global search",
                 ToolPanelView::WarpDrive => "Warp Drive",
                 ToolPanelView::ConversationListView => "Agent conversations",
@@ -22413,7 +22681,18 @@ impl Workspace {
             main_content = main_content.with_child(Shrinkable::new(1.0, terminal_content).finish());
         }
 
-        let clickable_element = EventHandler::new(main_content.finish())
+        let show_right_overlay =
+            !vertical_tabs_active && self.should_render_right_drawer_overlay(pane_group, app);
+        let content_with_overlay = if show_right_overlay {
+            Stack::new()
+                .with_child(main_content.finish())
+                .with_child(self.render_right_drawer_overlay(pane_group, app))
+                .finish()
+        } else {
+            main_content.finish()
+        };
+
+        let clickable_element = EventHandler::new(content_with_overlay)
             .on_back_mouse_down(|ctx, _app, _position| {
                 ctx.dispatch_typed_action(WorkspaceAction::ActivatePrevTab);
                 DispatchEventResult::StopPropagation
@@ -23087,7 +23366,83 @@ impl Workspace {
             }
         }
 
-        panels_view.finish()
+        if vertical_tabs_active
+            && self
+                .should_render_right_drawer_overlay(self.active_tab_pane_group().as_ref(app), app)
+        {
+            let pane_group = self.active_tab_pane_group().as_ref(app);
+            Stack::new()
+                .with_child(panels_view.finish())
+                .with_child(self.render_right_drawer_overlay(pane_group, app))
+                .finish()
+        } else {
+            panels_view.finish()
+        }
+    }
+
+    fn should_render_right_drawer_overlay(&self, pane_group: &PaneGroup, app: &AppContext) -> bool {
+        pane_group.right_panel_open
+            && !pane_group.is_right_panel_maximized
+            && self.right_panel_view.as_ref(app).display_mode() == RightDrawerDisplayMode::Overlay
+            && (pane_group.right_panel_mode == RightPanelMode::FileViewer
+                || HeaderToolbarItemKind::CodeReview.is_supported(app))
+    }
+
+    fn render_right_drawer_overlay(
+        &self,
+        pane_group: &PaneGroup,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let drawer = ChildView::new(&self.right_panel_view).finish();
+        let show_floating_terminal_close = pane_group.right_panel_mode
+            == RightPanelMode::FileViewer
+            && pane_group.sole_visible_pane_id().is_some()
+            && pane_group.has_terminal_pane(app);
+
+        let overlay_element = if show_floating_terminal_close {
+            let appearance = Appearance::as_ref(app);
+            let theme = appearance.theme();
+            let icon_color = theme.sub_text_color(theme.background());
+            let tooltip = appearance
+                .ui_builder()
+                .tool_tip("Close terminal".to_string())
+                .build()
+                .finish();
+            let close_btn = Container::new(
+                icon_button_with_color(
+                    appearance,
+                    icons::Icon::X,
+                    false,
+                    self.close_terminal_overlay_button_mouse_state.clone(),
+                    icon_color,
+                )
+                .with_tooltip(move || tooltip)
+                .build()
+                .on_click(|ctx, _, _| {
+                    ctx.dispatch_typed_action(WorkspaceAction::CloseTerminalForFileDrawer);
+                })
+                .with_cursor(Cursor::PointingHand)
+                .finish(),
+            )
+            .with_background(theme.surface_2())
+            .with_border(Border::all(1.0).with_border_fill(theme.outline()))
+            .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+            .with_vertical_padding(2.)
+            .with_horizontal_padding(2.)
+            .with_margin_top(6.)
+            .with_margin_right(8.)
+            .finish();
+
+            Flex::row()
+                .with_main_axis_size(MainAxisSize::Min)
+                .with_child(Align::new(close_btn).top_left().finish())
+                .with_child(drawer)
+                .finish()
+        } else {
+            drawer
+        };
+
+        Align::new(overlay_element).right().finish()
     }
 
     fn is_mailbox_on_left(config: &HeaderToolbarChipSelection) -> bool {
@@ -23117,7 +23472,9 @@ impl Workspace {
         config: &HeaderToolbarChipSelection,
         app: &AppContext,
     ) -> Option<Box<dyn Element>> {
-        if !item.is_supported(app) || !item.is_panel() {
+        let allow_file_viewer_panel = matches!(item, HeaderToolbarItemKind::CodeReview)
+            && pane_group.right_panel_mode == RightPanelMode::FileViewer;
+        if (!allow_file_viewer_panel && !item.is_supported(app)) || !item.is_panel() {
             return None;
         }
         match item {
@@ -23146,6 +23503,11 @@ impl Workspace {
                 if pane_group.is_right_panel_maximized {
                     return None;
                 }
+                if self.right_panel_view.as_ref(app).display_mode()
+                    == RightDrawerDisplayMode::Overlay
+                {
+                    return None;
+                }
                 Some(ChildView::new(&self.right_panel_view).finish())
             }
             HeaderToolbarItemKind::AgentManagement
@@ -23163,7 +23525,9 @@ impl Workspace {
         if !pane_group.right_panel_open || !pane_group.is_right_panel_maximized {
             return None;
         }
-        if !HeaderToolbarItemKind::CodeReview.is_supported(app) {
+        if pane_group.right_panel_mode != RightPanelMode::FileViewer
+            && !HeaderToolbarItemKind::CodeReview.is_supported(app)
+        {
             return None;
         }
         Some(Shrinkable::new(1.0, ChildView::new(&self.right_panel_view).finish()).finish())
@@ -24075,6 +24439,7 @@ impl Workspace {
         let mut views = vec![];
         if cfg!(feature = "local_fs") && *CodeSettings::as_ref(ctx).show_project_explorer.value() {
             views.push(ToolPanelView::ProjectExplorer);
+            views.push(ToolPanelView::FileSearch);
         }
         if !ChannelState::is_local_only()
             && FeatureFlag::AgentViewConversationListView.is_enabled()
@@ -25252,8 +25617,17 @@ impl TypedActionView for Workspace {
                 if self.left_panel_view.is_self_or_child_focused(ctx) {
                     self.close_left_panel(ctx);
                 } else if self.right_panel_view.is_self_or_child_focused(ctx) {
-                    let pane_group_handle = self.active_tab_pane_group().clone();
-                    self.close_right_panel(&pane_group_handle, ctx);
+                    self.right_panel_view.update(ctx, |rp, ctx| {
+                        rp.request_close_panel(ctx);
+                    });
+                }
+            }
+            CloseTerminalForFileDrawer => {
+                let pane_group = self.active_tab_pane_group().clone();
+                if let Some(pane_id) = pane_group.as_ref(ctx).sole_visible_pane_id() {
+                    pane_group.update(ctx, |pg, ctx| {
+                        pg.close_pane_with_confirmation(pane_id, ctx);
+                    });
                 }
             }
             OpenInExplorer { path } => {
@@ -26437,6 +26811,13 @@ impl TypedActionView for Workspace {
             OpenProjectExplorer => {
                 if *CodeSettings::as_ref(ctx).show_project_explorer {
                     self.open_left_panel_view(&LeftPanelAction::ProjectExplorer, ctx);
+                }
+            }
+            ToggleFileSearch => {
+                if *CodeSettings::as_ref(ctx).show_project_explorer {
+                    let is_showing =
+                        self.left_panel_view.as_ref(ctx).active_view() == ToolPanelView::FileSearch;
+                    self.toggle_left_panel_view(&LeftPanelAction::FileSearch, is_showing, ctx);
                 }
             }
             ToggleWarpDrive => {

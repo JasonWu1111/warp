@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,9 +10,10 @@ use warp_core::ui::Icon;
 use warp_errors::report_error;
 use warp_util::path::LineAndColumnArg;
 use warpui::elements::{
-    ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CrossAxisAlignment, DragBarSide,
-    Element, Empty, Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement,
-    PositionedElementAnchor, Resizable, ResizableStateHandle, Shrinkable, Text,
+    Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
+    CrossAxisAlignment, DispatchEventResult, DragBarSide, DropShadow, Element, Empty, EventHandler,
+    Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement,
+    PositionedElementAnchor, Radius, Rect, Resizable, ResizableStateHandle, Shrinkable, Text,
     resizable_state_handle,
 };
 use warpui::fonts::{Properties, Weight};
@@ -25,7 +27,13 @@ use warpui::{
 
 use crate::ai::agent::AgentReviewCommentBatch;
 use crate::appearance::{Appearance, AppearanceEvent};
+#[cfg(feature = "local_fs")]
+use crate::code::SaveOutcome;
 use crate::code::buffer_location::LocalOrRemotePath;
+#[cfg(feature = "local_fs")]
+use crate::code::editor_management::CodeSource;
+#[cfg(feature = "local_fs")]
+use crate::code::view::{CodeView, CodeViewEvent};
 use crate::code_review::code_review_header::HEADER_BUTTON_PADDING;
 #[cfg(feature = "local_fs")]
 use crate::code_review::code_review_view::CodeReviewAction;
@@ -36,15 +44,25 @@ use crate::code_review::code_review_view::{
 use crate::code_review::diff_state::DiffStateModel;
 use crate::code_review::telemetry_event::CodeReviewContextDestination;
 use crate::drive::panel::{MAX_SIDEBAR_WIDTH_RATIO, MIN_SIDEBAR_WIDTH};
+#[cfg(feature = "local_fs")]
+use crate::notebooks::file::{FileNotebookEvent, FileNotebookView};
+#[cfg(feature = "local_fs")]
+use crate::pane_group::PaneEvent;
 use crate::pane_group::pane::view::header::PANE_HEADER_HEIGHT;
 use crate::pane_group::pane::view::header::components::HEADER_EDGE_PADDING;
 use crate::pane_group::{
     Event as PaneGroupEvent, PaneGroup, WorkingDirectoriesEvent, WorkingDirectoriesModel,
 };
+#[cfg(feature = "local_fs")]
+use crate::search::ItemHighlightState;
+#[cfg(feature = "local_fs")]
+use crate::search::files::icon::icon_from_file_path;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::terminal::CLIAgent;
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
 use crate::terminal::input::MenuPositioning;
+#[cfg(feature = "local_fs")]
+use crate::terminal::model::session::Session;
 use crate::terminal::resizable_data::{ModalType, ResizableData};
 use crate::terminal::view::TerminalView;
 use crate::ui_components::buttons::icon_button_with_color;
@@ -55,9 +73,12 @@ use crate::util::openable_file_type::FileTarget;
 use crate::util::path::{display_name_with_host, display_path_with_host};
 use crate::view_components::action_button::{ActionButton, PaneHeaderTheme};
 #[cfg(feature = "local_fs")]
-use crate::view_components::action_button::{NakedTheme, TooltipAlignment};
+use crate::view_components::action_button::{
+    ButtonSize, NakedTheme, PrimaryTheme, SecondaryTheme, TooltipAlignment,
+};
 use crate::view_components::{Dropdown, DropdownItem};
-use crate::workspace::WorkspaceAction;
+#[cfg(feature = "local_fs")]
+use crate::workspace::ActiveSession;
 use crate::workspace::view::TOGGLE_RIGHT_PANEL_BINDING_NAME;
 
 /// Describes which agent destination is available for sending review comments.
@@ -389,6 +410,128 @@ impl CodeReviewState {
     }
 }
 
+/// Which content surface is currently active in [`RightPanelView`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RightPanelMode {
+    #[default]
+    CodeReview,
+    FileViewer,
+}
+
+/// Whether [`RightPanelView`] floats over the active tab without resizing the terminal
+/// or docks side-by-side inside the workspace layout row.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RightDrawerDisplayMode {
+    #[default]
+    Overlay,
+    Docked,
+}
+
+impl RightDrawerDisplayMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Overlay => Self::Docked,
+            Self::Docked => Self::Overlay,
+        }
+    }
+}
+
+#[cfg(feature = "local_fs")]
+#[derive(Clone)]
+pub enum DrawerFileTargetKind {
+    Code {
+        source: CodeSource,
+        line_col: Option<LineAndColumnArg>,
+    },
+    Markdown {
+        session: Option<Arc<Session>>,
+        code_source: Option<CodeSource>,
+    },
+}
+
+#[cfg(feature = "local_fs")]
+#[derive(Clone)]
+pub struct DrawerFileRequest {
+    pub location: LocalOrRemotePath,
+    pub kind: DrawerFileTargetKind,
+}
+
+#[cfg(feature = "local_fs")]
+enum DrawerFileContent {
+    Code {
+        code_view: ViewHandle<CodeView>,
+        source: CodeSource,
+        line_col: Option<LineAndColumnArg>,
+    },
+    Markdown {
+        notebook_view: ViewHandle<FileNotebookView>,
+        session: Option<Arc<Session>>,
+        code_source: Option<CodeSource>,
+    },
+}
+
+#[cfg(feature = "local_fs")]
+#[derive(Clone)]
+enum PendingDrawerAction {
+    SwitchToFile(DrawerFileRequest),
+    CloseDrawer,
+    SwitchToCodeReview {
+        repo_path: Option<LocalOrRemotePath>,
+        diff_state_model: ModelHandle<DiffStateModel>,
+    },
+}
+
+#[cfg(feature = "local_fs")]
+struct DrawerFileState {
+    location: LocalOrRemotePath,
+    content: DrawerFileContent,
+    pending_action: Option<PendingDrawerAction>,
+}
+
+#[cfg(feature = "local_fs")]
+impl DrawerFileState {
+    fn has_unsaved_changes(&self, app: &AppContext) -> bool {
+        match &self.content {
+            DrawerFileContent::Code { code_view, .. } => {
+                code_view.as_ref(app).contains_unsaved_changes(app)
+            }
+            DrawerFileContent::Markdown { .. } => false,
+        }
+    }
+
+    fn shows_unsaved_indicator(&self, app: &AppContext) -> bool {
+        match &self.content {
+            DrawerFileContent::Code { code_view, .. } => code_view
+                .as_ref(app)
+                .active_tab_shows_unsaved_indicator(app),
+            DrawerFileContent::Markdown { .. } => false,
+        }
+    }
+
+    fn to_request(&self) -> DrawerFileRequest {
+        let kind = match &self.content {
+            DrawerFileContent::Code {
+                source, line_col, ..
+            } => DrawerFileTargetKind::Code {
+                source: source.clone(),
+                line_col: *line_col,
+            },
+            DrawerFileContent::Markdown {
+                session,
+                code_source,
+                ..
+            } => DrawerFileTargetKind::Markdown {
+                session: session.clone(),
+                code_source: code_source.clone(),
+            },
+        };
+        DrawerFileRequest {
+            location: self.location.clone(),
+            kind,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
 pub enum RightPanelAction {
@@ -399,12 +542,25 @@ pub enum RightPanelAction {
     },
     OpenRepository,
     ToggleMaximize,
+    ToggleDisplayMode,
+    ClosePanel,
+    #[cfg(feature = "local_fs")]
+    ResolvePendingDrawerSave,
+    #[cfg(feature = "local_fs")]
+    ResolvePendingDrawerDiscard,
+    #[cfg(feature = "local_fs")]
+    ResolvePendingDrawerCancel,
+    #[cfg(feature = "local_fs")]
+    CompletePendingDrawerAction,
 }
 
 #[derive(Clone, Debug)]
 #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
 pub enum RightPanelEvent {
     ToggleMaximize,
+    ToggleDisplayMode,
+    ClosePanel,
+    ModeChanged(RightPanelMode),
     #[cfg(feature = "local_fs")]
     OpenFileWithTarget {
         path: PathBuf,
@@ -430,10 +586,20 @@ pub struct RightPanelView {
     pub active_pane_group: Option<ViewHandle<PaneGroup>>,
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
     working_directories_model: ModelHandle<WorkingDirectoriesModel>,
+    display_mode: RightDrawerDisplayMode,
+    pin_display_mode_button: ViewHandle<ActionButton>,
     maximize_button: ViewHandle<ActionButton>,
     code_review_state: Option<CodeReviewState>,
     #[cfg(feature = "local_fs")]
     code_review_session_env: Option<CodeReviewSessionEnv>,
+    #[cfg(feature = "local_fs")]
+    drawer_files: HashMap<EntityId, DrawerFileState>,
+    #[cfg(feature = "local_fs")]
+    pending_save_button: ViewHandle<ActionButton>,
+    #[cfg(feature = "local_fs")]
+    pending_discard_button: ViewHandle<ActionButton>,
+    #[cfg(feature = "local_fs")]
+    pending_cancel_button: ViewHandle<ActionButton>,
     is_agent_management_view_open: bool,
     panel_position: super::PanelPosition,
 }
@@ -491,6 +657,10 @@ impl RightPanelView {
             }
         });
 
+        let display_mode = RightDrawerDisplayMode::default();
+        let pin_display_mode_button =
+            ctx.add_typed_action_view(|_| Self::build_display_mode_button(display_mode));
+
         let maximize_button = ctx.add_typed_action_view(|_| {
             ActionButton::new("", PaneHeaderTheme)
                 .with_icon(Icon::Maximize)
@@ -503,10 +673,37 @@ impl RightPanelView {
         #[cfg(feature = "local_fs")]
         let open_repository_button = ctx.add_typed_action_view(|_| {
             ActionButton::new("Open repository", NakedTheme)
-                .with_size(crate::view_components::action_button::ButtonSize::Small)
+                .with_size(ButtonSize::Small)
                 .with_tooltip("Navigate to a repo and initialize it for coding")
                 .with_tooltip_alignment(TooltipAlignment::Center)
                 .on_click(|ctx| ctx.dispatch_typed_action(RightPanelAction::OpenRepository))
+        });
+
+        #[cfg(feature = "local_fs")]
+        let pending_save_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Save", PrimaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RightPanelAction::ResolvePendingDrawerSave)
+                })
+        });
+
+        #[cfg(feature = "local_fs")]
+        let pending_discard_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Discard", SecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RightPanelAction::ResolvePendingDrawerDiscard)
+                })
+        });
+
+        #[cfg(feature = "local_fs")]
+        let pending_cancel_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Cancel", NakedTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RightPanelAction::ResolvePendingDrawerCancel)
+                })
         });
 
         Self {
@@ -517,13 +714,391 @@ impl RightPanelView {
             open_repository_button,
             active_pane_group: None,
             working_directories_model,
+            display_mode,
+            pin_display_mode_button,
             maximize_button,
             code_review_state,
             #[cfg(feature = "local_fs")]
             code_review_session_env: None,
+            #[cfg(feature = "local_fs")]
+            drawer_files: HashMap::new(),
+            #[cfg(feature = "local_fs")]
+            pending_save_button,
+            #[cfg(feature = "local_fs")]
+            pending_discard_button,
+            #[cfg(feature = "local_fs")]
+            pending_cancel_button,
             is_agent_management_view_open: false,
             panel_position: super::PanelPosition::Right,
         }
+    }
+
+    fn build_display_mode_button(display_mode: RightDrawerDisplayMode) -> ActionButton {
+        let (icon, tooltip) = match display_mode {
+            RightDrawerDisplayMode::Overlay => (Icon::Pin, "Dock drawer side-by-side"),
+            RightDrawerDisplayMode::Docked => (Icon::PinFilled, "Switch drawer to overlay"),
+        };
+        ActionButton::new("", PaneHeaderTheme)
+            .with_icon(icon)
+            .with_tooltip(tooltip)
+            .with_tooltip_positioning_provider(Arc::new(MenuPositioning::BelowInputBox))
+            .on_click(|ctx| ctx.dispatch_typed_action(RightPanelAction::ToggleDisplayMode))
+    }
+
+    pub fn display_mode(&self) -> RightDrawerDisplayMode {
+        self.display_mode
+    }
+
+    pub fn toggle_display_mode(&mut self, ctx: &mut ViewContext<Self>) {
+        self.display_mode = self.display_mode.toggled();
+        let next_mode = self.display_mode;
+        self.pin_display_mode_button.update(ctx, |button, ctx| {
+            *button = Self::build_display_mode_button(next_mode);
+            ctx.notify();
+        });
+        ctx.emit(RightPanelEvent::ToggleDisplayMode);
+        ctx.notify();
+    }
+
+    fn active_panel_mode(&self, app: &AppContext) -> RightPanelMode {
+        self.active_pane_group
+            .as_ref()
+            .map(|pg| pg.as_ref(app).right_panel_mode)
+            .unwrap_or(RightPanelMode::CodeReview)
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn active_drawer_file(&self) -> Option<&DrawerFileState> {
+        let pane_group_id = self.active_pane_group.as_ref()?.id();
+        self.drawer_files.get(&pane_group_id)
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub fn peek_drawer_file_for_promotion(
+        &self,
+        pane_group_id: EntityId,
+    ) -> Option<DrawerFileRequest> {
+        self.drawer_files
+            .get(&pane_group_id)
+            .map(DrawerFileState::to_request)
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub fn clear_drawer_file(&mut self, pane_group_id: EntityId, ctx: &mut ViewContext<Self>) {
+        if let Some(removed) = self.drawer_files.remove(&pane_group_id) {
+            if let DrawerFileContent::Code { code_view, .. } = removed.content {
+                code_view.update(ctx, |view, ctx| {
+                    view.cleanup_all_tabs(ctx);
+                });
+            }
+            ctx.notify();
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub fn has_unsaved_drawer_changes(&self, pane_group_id: EntityId, app: &AppContext) -> bool {
+        self.drawer_files
+            .get(&pane_group_id)
+            .is_some_and(|state| state.has_unsaved_changes(app))
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn build_drawer_file_state(
+        &self,
+        pane_group_id: EntityId,
+        request: DrawerFileRequest,
+        ctx: &mut ViewContext<Self>,
+    ) -> DrawerFileState {
+        let location = request.location.clone();
+        let content = match request.kind {
+            DrawerFileTargetKind::Code { source, line_col } => {
+                let code_view =
+                    ctx.add_typed_action_view(|ctx| CodeView::new(source.clone(), line_col, ctx));
+                ctx.subscribe_to_view(&code_view, move |me, _, event, ctx| match event {
+                    CodeViewEvent::UnsavedStateChanged
+                    | CodeViewEvent::TabChanged { .. }
+                    | CodeViewEvent::FileOpened { .. } => {
+                        ctx.notify();
+                    }
+                    CodeViewEvent::Pane(PaneEvent::ReplaceWithFilePane {
+                        path,
+                        source,
+                        scroll_fraction,
+                    }) => {
+                        let session = ActiveSession::as_ref(ctx).session(ctx.window_id());
+                        let next_request = DrawerFileRequest {
+                            location: path.clone(),
+                            kind: DrawerFileTargetKind::Markdown {
+                                session,
+                                code_source: source.clone(),
+                            },
+                        };
+                        me.replace_drawer_file_now(pane_group_id, next_request, ctx);
+                        if let Some(fraction) = scroll_fraction
+                            && let Some(DrawerFileState {
+                                content: DrawerFileContent::Markdown { notebook_view, .. },
+                                ..
+                            }) = me.drawer_files.get(&pane_group_id)
+                        {
+                            let fraction = fraction.into_inner();
+                            notebook_view.update(ctx, |view, _| {
+                                view.set_pending_scroll_fraction(Some(fraction));
+                            });
+                        }
+                    }
+                    CodeViewEvent::OpenLspLogs { log_path } => {
+                        ctx.emit(RightPanelEvent::OpenLspLogs {
+                            log_path: log_path.clone(),
+                        });
+                    }
+                    CodeViewEvent::Pane(_) | CodeViewEvent::RunTabConfigSkill { .. } => {}
+                });
+                DrawerFileContent::Code {
+                    code_view,
+                    source,
+                    line_col,
+                }
+            }
+            DrawerFileTargetKind::Markdown {
+                session,
+                code_source,
+            } => {
+                let notebook_view = ctx.add_typed_action_view(|ctx| {
+                    let mut view = FileNotebookView::new(ctx);
+                    view.set_code_source(code_source.clone());
+                    view.open(location.clone(), session.clone(), ctx);
+                    view
+                });
+                ctx.subscribe_to_view(&notebook_view, move |me, _, event, ctx| match event {
+                    FileNotebookEvent::Pane(PaneEvent::ReplaceWithCodePane {
+                        path,
+                        source,
+                        scroll_fraction,
+                    }) => {
+                        let resolved_source =
+                            source.clone().unwrap_or_else(|| CodeSource::FileTree {
+                                location: path.clone(),
+                            });
+                        let next_request = DrawerFileRequest {
+                            location: path.clone(),
+                            kind: DrawerFileTargetKind::Code {
+                                source: resolved_source,
+                                line_col: None,
+                            },
+                        };
+                        me.replace_drawer_file_now(pane_group_id, next_request, ctx);
+                        if let Some(fraction) = scroll_fraction
+                            && let Some(DrawerFileState {
+                                content: DrawerFileContent::Code { code_view, .. },
+                                ..
+                            }) = me.drawer_files.get(&pane_group_id)
+                        {
+                            let fraction = fraction.into_inner();
+                            code_view.update(ctx, |view, ctx| {
+                                view.set_pending_scroll_fraction(fraction, ctx);
+                            });
+                        }
+                    }
+                    FileNotebookEvent::FileLoaded | FileNotebookEvent::TitleUpdated => {
+                        ctx.notify();
+                    }
+                    FileNotebookEvent::OpenFileWithTarget {
+                        path,
+                        target,
+                        line_col,
+                    } => {
+                        ctx.emit(RightPanelEvent::OpenFileWithTarget {
+                            path: path.clone(),
+                            target: target.clone(),
+                            line_col: *line_col,
+                        });
+                    }
+                    FileNotebookEvent::Pane(_) | FileNotebookEvent::RunWorkflow { .. } => {}
+                });
+                DrawerFileContent::Markdown {
+                    notebook_view,
+                    session,
+                    code_source,
+                }
+            }
+        };
+
+        DrawerFileState {
+            location,
+            content,
+            pending_action: None,
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn focus_drawer_content(content: &DrawerFileContent, ctx: &mut ViewContext<Self>) {
+        match content {
+            DrawerFileContent::Code { code_view, .. } => {
+                code_view.update(ctx, |view, ctx| view.focus(ctx));
+            }
+            DrawerFileContent::Markdown { notebook_view, .. } => {
+                ctx.focus(notebook_view);
+            }
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn replace_drawer_file_now(
+        &mut self,
+        pane_group_id: EntityId,
+        request: DrawerFileRequest,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if let Some(previous) = self.drawer_files.remove(&pane_group_id)
+            && let DrawerFileContent::Code { code_view, .. } = previous.content
+        {
+            code_view.update(ctx, |view, ctx| view.cleanup_all_tabs(ctx));
+        }
+
+        let new_state = self.build_drawer_file_state(pane_group_id, request, ctx);
+        Self::focus_drawer_content(&new_state.content, ctx);
+        self.drawer_files.insert(pane_group_id, new_state);
+        ctx.notify();
+    }
+
+    /// Opens a file inside the single reused right drawer for `pane_group_id`.
+    /// When the currently loaded file has unsaved changes, defers the switch and
+    /// prompts the user to save or discard instead of overwriting edits.
+    #[cfg(feature = "local_fs")]
+    pub fn open_file_in_drawer(
+        &mut self,
+        pane_group_id: EntityId,
+        request: DrawerFileRequest,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if let Some(existing) = self.drawer_files.get_mut(&pane_group_id) {
+            if existing.location == request.location {
+                let same_kind = matches!(
+                    (&existing.content, &request.kind),
+                    (
+                        DrawerFileContent::Code { .. },
+                        DrawerFileTargetKind::Code { .. }
+                    ) | (
+                        DrawerFileContent::Markdown { .. },
+                        DrawerFileTargetKind::Markdown { .. }
+                    )
+                );
+                if same_kind {
+                    existing.pending_action = None;
+                    if let (
+                        DrawerFileContent::Code {
+                            code_view,
+                            line_col: stored_line_col,
+                            ..
+                        },
+                        DrawerFileTargetKind::Code {
+                            line_col: Some(lc), ..
+                        },
+                    ) = (&mut existing.content, &request.kind)
+                    {
+                        *stored_line_col = Some(*lc);
+                        code_view.update(ctx, |view, ctx| view.jump_to_line_col(*lc, ctx));
+                    }
+                    let content_ref = &self.drawer_files[&pane_group_id].content;
+                    Self::focus_drawer_content(content_ref, ctx);
+                    ctx.notify();
+                    return;
+                }
+            }
+
+            if existing.has_unsaved_changes(ctx) {
+                existing.pending_action = Some(PendingDrawerAction::SwitchToFile(request));
+                ctx.notify();
+                return;
+            }
+        }
+
+        self.replace_drawer_file_now(pane_group_id, request, ctx);
+    }
+
+    /// Requests closing the right panel, prompting first if a drawer file has unsaved changes.
+    pub fn request_close_panel(&mut self, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "local_fs")]
+        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
+            && let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+            && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+            && state.has_unsaved_changes(ctx)
+        {
+            state.pending_action = Some(PendingDrawerAction::CloseDrawer);
+            ctx.notify();
+            return;
+        }
+        ctx.emit(RightPanelEvent::ClosePanel);
+    }
+
+    /// Attempts to switch the drawer to Code Review mode. Returns `false` if deferred
+    /// behind an unsaved-changes confirmation prompt for the active file drawer.
+    #[cfg(feature = "local_fs")]
+    pub fn request_open_code_review(
+        &mut self,
+        repo_path: Option<LocalOrRemotePath>,
+        diff_state_model: ModelHandle<DiffStateModel>,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
+            && let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+            && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+            && state.has_unsaved_changes(ctx)
+        {
+            state.pending_action = Some(PendingDrawerAction::SwitchToCodeReview {
+                repo_path,
+                diff_state_model,
+            });
+            ctx.notify();
+            return false;
+        }
+
+        self.open_code_review(repo_path, diff_state_model, ctx);
+        true
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn execute_pending_drawer_action(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {
+            return;
+        };
+        let pending = self
+            .drawer_files
+            .get_mut(&pane_group_id)
+            .and_then(|state| state.pending_action.take());
+        let Some(pending) = pending else {
+            return;
+        };
+
+        match pending {
+            PendingDrawerAction::SwitchToFile(request) => {
+                self.replace_drawer_file_now(pane_group_id, request, ctx);
+            }
+            PendingDrawerAction::CloseDrawer => {
+                self.clear_drawer_file(pane_group_id, ctx);
+                ctx.emit(RightPanelEvent::ClosePanel);
+            }
+            PendingDrawerAction::SwitchToCodeReview {
+                repo_path,
+                diff_state_model,
+            } => {
+                self.clear_drawer_file(pane_group_id, ctx);
+                self.open_code_review(repo_path, diff_state_model, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::CodeReview));
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
+    pub fn focus_active_content(&self, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "local_fs")]
+        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer {
+            if let Some(state) = self.active_drawer_file() {
+                Self::focus_drawer_content(&state.content, ctx);
+            }
+            return;
+        }
+        self.focus_active_code_review_view(ctx);
     }
 
     pub fn set_agent_management_view_open(&mut self, is_open: bool, ctx: &mut ViewContext<Self>) {
@@ -830,19 +1405,35 @@ impl RightPanelView {
         .with_tooltip(move || tooltip)
         .build()
         .on_click(move |ctx, _, _| {
-            ctx.dispatch_typed_action(WorkspaceAction::ToggleRightPanel);
+            ctx.dispatch_typed_action(RightPanelAction::ClosePanel);
         })
         .with_cursor(Cursor::PointingHand)
         .finish()
     }
 
-    fn render_simple_header(&self, close_button: Box<dyn Element>) -> Box<dyn Element> {
+    fn render_display_mode_button(&self) -> Box<dyn Element> {
+        ConstrainedBox::new(ChildView::new(&self.pin_display_mode_button).finish())
+            .with_height(warp_core::ui::icons::ICON_DIMENSIONS)
+            .with_width(warp_core::ui::icons::ICON_DIMENSIONS)
+            .finish()
+    }
+
+    fn render_simple_header(
+        &self,
+        close_button: Box<dyn Element>,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
         let left_spacer = Box::new(Shrinkable::new(1.0, Empty::new().finish()));
+        let mut right_controls = Vec::new();
+        if !self.is_maximized(app) {
+            right_controls.push(self.render_display_mode_button());
+        }
+        right_controls.push(close_button);
         Container::new(
             ConstrainedBox::new(
                 Flex::row()
                     .with_child(left_spacer)
-                    .with_children(vec![close_button])
+                    .with_children(right_controls)
                     .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
                     .with_cross_axis_alignment(CrossAxisAlignment::Center)
                     .finish(),
@@ -855,12 +1446,248 @@ impl RightPanelView {
         .finish()
     }
 
+    #[cfg(feature = "local_fs")]
+    fn render_unsaved_changes_banner(
+        &self,
+        state: &DrawerFileState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Option<Box<dyn Element>> {
+        let pending = state.pending_action.as_ref()?;
+        let current_name = display_name_with_host(&state.location, app);
+        let message = match pending {
+            PendingDrawerAction::SwitchToFile(next) => {
+                let next_name = display_name_with_host(&next.location, app);
+                format!("Unsaved changes in {current_name}. Save before opening {next_name}?")
+            }
+            PendingDrawerAction::CloseDrawer => {
+                format!("Unsaved changes in {current_name}. Save before closing?")
+            }
+            PendingDrawerAction::SwitchToCodeReview { .. } => {
+                format!("Unsaved changes in {current_name}. Save before opening Code Review?")
+            }
+        };
+
+        let theme = appearance.theme();
+        let text_color = theme.foreground();
+        let bg_color = theme.surface_2();
+        let border_color = theme.outline();
+
+        let actions = Flex::row()
+            .with_main_axis_size(MainAxisSize::Min)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(
+                Container::new(ChildView::new(&self.pending_save_button).finish())
+                    .with_margin_right(6.)
+                    .finish(),
+            )
+            .with_child(
+                Container::new(ChildView::new(&self.pending_discard_button).finish())
+                    .with_margin_right(6.)
+                    .finish(),
+            )
+            .with_child(ChildView::new(&self.pending_cancel_button).finish())
+            .finish();
+
+        let content = Flex::row()
+            .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_child(
+                Shrinkable::new(
+                    1.0,
+                    Container::new(
+                        Text::new_inline(
+                            message,
+                            appearance.ui_font_family(),
+                            appearance.ui_font_size(),
+                        )
+                        .with_color(text_color.into())
+                        .finish(),
+                    )
+                    .with_margin_right(10.)
+                    .finish(),
+                )
+                .finish(),
+            )
+            .with_child(actions)
+            .finish();
+
+        Some(
+            Container::new(content)
+                .with_background(bg_color)
+                .with_border(Border::bottom(1.0).with_border_fill(border_color))
+                .with_horizontal_padding(CONTENT_LEFT_MARGIN)
+                .with_vertical_padding(8.)
+                .finish(),
+        )
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_file_viewer_header(
+        &self,
+        state: &DrawerFileState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let text_color = theme.foreground();
+        let sub_text_color = theme.sub_text_color(bg);
+        let accent_color = theme.accent().into_solid();
+
+        let file_name = display_name_with_host(&state.location, app);
+        let full_path = display_path_with_host(&state.location, true, app);
+        let file_icon = icon_from_file_path(&file_name, appearance, ItemHighlightState::Default);
+
+        let mut left_section = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Max);
+
+        left_section.add_child(
+            Container::new(
+                ConstrainedBox::new(file_icon)
+                    .with_width(16.)
+                    .with_height(16.)
+                    .finish(),
+            )
+            .with_margin_right(6.)
+            .finish(),
+        );
+
+        left_section.add_child(
+            Container::new(
+                Text::new_inline(
+                    file_name.clone(),
+                    appearance.ui_font_family(),
+                    appearance.ui_font_size(),
+                )
+                .with_style(Properties::default().weight(Weight::Semibold))
+                .with_color(text_color.into())
+                .finish(),
+            )
+            .with_margin_right(6.)
+            .finish(),
+        );
+
+        if state.shows_unsaved_indicator(app) {
+            left_section.add_child(
+                Container::new(
+                    ConstrainedBox::new(
+                        Rect::new()
+                            .with_background_color(accent_color)
+                            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+                            .finish(),
+                    )
+                    .with_width(7.)
+                    .with_height(7.)
+                    .finish(),
+                )
+                .with_margin_right(8.)
+                .finish(),
+            );
+        }
+
+        if full_path != file_name {
+            left_section.add_child(
+                Shrinkable::new(
+                    1.0,
+                    Text::new_inline(
+                        full_path,
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size() - 1.,
+                    )
+                    .with_color(sub_text_color.into())
+                    .finish(),
+                )
+                .finish(),
+            );
+        }
+
+        let markdown_toggle = match &state.content {
+            DrawerFileContent::Code { code_view, .. } => {
+                code_view.as_ref(app).markdown_mode_segmented_control()
+            }
+            DrawerFileContent::Markdown { notebook_view, .. } => {
+                notebook_view.as_ref(app).markdown_mode_segmented_control()
+            }
+        };
+
+        let mut right_section = Vec::new();
+        if let Some(toggle) = markdown_toggle {
+            right_section.push(
+                Container::new(ChildView::new(toggle).finish())
+                    .with_margin_right(6.)
+                    .finish(),
+            );
+        }
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
+        }
+        right_section.push(self.render_maximize_pane_button());
+        right_section.push(self.close_button(appearance, app));
+
+        Container::new(
+            ConstrainedBox::new(
+                Flex::row()
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Clipped::new(Shrinkable::new(1.0, left_section.finish()).finish()).finish(),
+                    )
+                    .with_children(right_section)
+                    .finish(),
+            )
+            .with_height(PANE_HEADER_HEIGHT)
+            .finish(),
+        )
+        .with_border(Border::bottom(1.0).with_border_fill(theme.outline()))
+        .with_padding_left(CONTENT_LEFT_MARGIN)
+        .with_padding_right(CONTENT_RIGHT_MARGIN)
+        .finish()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_file_viewer_content(
+        &self,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some(state) = self.active_drawer_file() else {
+            let close_button = self.close_button(appearance, app);
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button, app))
+                .with_child(Shrinkable::new(1.0, Empty::new().finish()).finish())
+                .finish();
+        };
+
+        let header = self.render_file_viewer_header(state, appearance, app);
+        let body = match &state.content {
+            DrawerFileContent::Code { code_view, .. } => ChildView::new(code_view).finish(),
+            DrawerFileContent::Markdown { notebook_view, .. } => {
+                ChildView::new(notebook_view).finish()
+            }
+        };
+
+        let mut column = Flex::column().with_child(header);
+        if let Some(banner) = self.render_unsaved_changes_banner(state, appearance, app) {
+            column.add_child(banner);
+        }
+        column.add_child(Shrinkable::new(1.0, body).finish());
+        column.finish()
+    }
+
     fn render_panel_content(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
+
+        #[cfg(feature = "local_fs")]
+        if self.active_panel_mode(app) == RightPanelMode::FileViewer {
+            return self.render_file_viewer_content(appearance, app);
+        }
+
         let close_button = self.close_button(appearance, app);
 
         let Some(state) = &self.code_review_state else {
-            let simple_header = self.render_simple_header(close_button);
+            let simple_header = self.render_simple_header(close_button, app);
             return Flex::column()
                 .with_child(simple_header)
                 .with_child(
@@ -878,7 +1705,7 @@ impl RightPanelView {
         });
 
         let Some(selected_repo_path) = selected_repo_path else {
-            let simple_header = self.render_simple_header(close_button);
+            let simple_header = self.render_simple_header(close_button, app);
 
             #[cfg(feature = "local_fs")]
             let no_repo_body = {
@@ -930,7 +1757,7 @@ impl RightPanelView {
                 .with_child(code_review_content)
                 .finish()
         } else {
-            let simple_header = self.render_simple_header(close_button);
+            let simple_header = self.render_simple_header(close_button, app);
             Flex::column()
                 .with_child(simple_header)
                 .with_child(
@@ -1012,6 +1839,9 @@ impl RightPanelView {
         let mut right_section = Vec::new();
         if let Some(repo_dropdown) = self.render_repo_dropdown() {
             right_section.push(repo_dropdown);
+        }
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
         }
         right_section.push(self.render_maximize_pane_button());
         right_section.push(close_button);
@@ -1101,6 +1931,9 @@ impl RightPanelView {
         let mut right_section = Vec::new();
         if let Some(repo_dropdown) = self.render_repo_dropdown() {
             right_section.push(repo_dropdown);
+        }
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
         }
         right_section.push(self.render_maximize_pane_button());
         right_section.push(close_button);
@@ -1840,6 +2673,71 @@ impl TypedActionView for RightPanelView {
                 ctx.emit(RightPanelEvent::ToggleMaximize);
                 ctx.notify();
             }
+            RightPanelAction::ToggleDisplayMode => {
+                self.toggle_display_mode(ctx);
+            }
+            RightPanelAction::ClosePanel => {
+                self.request_close_panel(ctx);
+            }
+            RightPanelAction::ResolvePendingDrawerSave => {
+                let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {
+                    return;
+                };
+                let code_view =
+                    self.drawer_files
+                        .get(&pane_group_id)
+                        .and_then(|state| match &state.content {
+                            DrawerFileContent::Code { code_view, .. } => Some(code_view.clone()),
+                            DrawerFileContent::Markdown { .. } => None,
+                        });
+                if let Some(code_view) = code_view {
+                    let right_panel_handle = ctx.handle();
+                    code_view.update(ctx, |view, ctx| {
+                        view.save_active_tab_with_callback(
+                            Box::new(move |outcome, _view, ctx| {
+                                if outcome == SaveOutcome::Succeeded
+                                    && let Some(rp) = right_panel_handle.upgrade(ctx)
+                                {
+                                    rp.update(ctx, |rp, ctx| {
+                                        rp.handle_action(
+                                            &RightPanelAction::CompletePendingDrawerAction,
+                                            ctx,
+                                        );
+                                    });
+                                }
+                            }),
+                            ctx,
+                        );
+                    });
+                } else {
+                    self.execute_pending_drawer_action(ctx);
+                }
+            }
+            RightPanelAction::ResolvePendingDrawerDiscard => {
+                if let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+                    && let Some(state) = self.drawer_files.get(&pane_group_id)
+                    && let DrawerFileContent::Code { code_view, .. } = &state.content
+                {
+                    let code_view = code_view.clone();
+                    code_view.update(ctx, |view, ctx| {
+                        view.discard_active_tab_unsaved_changes(ctx);
+                    });
+                }
+                self.execute_pending_drawer_action(ctx);
+            }
+            RightPanelAction::ResolvePendingDrawerCancel => {
+                if let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+                    && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+                {
+                    state.pending_action = None;
+                    let content_ref = &self.drawer_files[&pane_group_id].content;
+                    Self::focus_drawer_content(content_ref, ctx);
+                    ctx.notify();
+                }
+            }
+            RightPanelAction::CompletePendingDrawerAction => {
+                self.execute_pending_drawer_action(ctx);
+            }
             RightPanelAction::OpenRepository => {
                 if let Some(active_pane_group) = &self.active_pane_group {
                     let terminal_view = active_pane_group.read(ctx, |pane_group, ctx| {
@@ -1887,7 +2785,7 @@ impl View for RightPanelView {
             super::PanelPosition::Left => DragBarSide::Right,
             super::PanelPosition::Right => DragBarSide::Left,
         };
-        Resizable::new(self.resizable_state_handle.clone(), panel_content)
+        let resizable = Resizable::new(self.resizable_state_handle.clone(), panel_content)
             .with_dragbar_side(drag_side)
             .on_resize(move |ctx, _| {
                 ctx.notify();
@@ -1897,6 +2795,28 @@ impl View for RightPanelView {
                 let max_width = window_size.x() * MAX_SIDEBAR_WIDTH_RATIO;
                 (min_width, max_width.max(min_width))
             }))
-            .finish()
+            .finish();
+
+        if self.display_mode == RightDrawerDisplayMode::Overlay {
+            let appearance = Appearance::as_ref(app);
+            let theme = appearance.theme();
+            let styled = Container::new(resizable)
+                .with_background(theme.background())
+                .with_border(Border::left(1.0).with_border_fill(theme.outline()))
+                .with_drop_shadow(DropShadow::default())
+                .finish();
+
+            EventHandler::new(styled)
+                .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+                .on_right_mouse_down(|_, _, _, _| DispatchEventResult::StopPropagation)
+                .on_scroll_wheel(|_, _, _, _| DispatchEventResult::StopPropagation)
+                .finish()
+        } else {
+            resizable
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "right_panel_tests.rs"]
+mod tests;

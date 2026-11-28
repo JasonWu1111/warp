@@ -330,6 +330,11 @@ impl FileNotebookView {
         self.code_source.as_ref()
     }
 
+    pub fn markdown_mode_segmented_control(&self) -> Option<&ViewHandle<MarkdownToggleView>> {
+        self.shows_markdown_toggle()
+            .then_some(&self.display_mode_segmented_control)
+    }
+
     /// Set the scroll fraction to restore once the file content is first loaded. Used to preserve
     /// scroll position when toggling markdown from raw to rendered.
     #[cfg_attr(not(feature = "local_fs"), expect(dead_code))]

@@ -263,3 +263,115 @@ mod process_impl {
 
 #[cfg(not(target_family = "wasm"))]
 pub use process_impl::{search, search_streaming};
+
+/// A local file discovered under one of the searched root directories.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectedFile {
+    pub root: PathBuf,
+    pub relative_path: String,
+}
+
+/// Walks `roots` respecting `.gitignore` and standard ignore rules (including
+/// dotfiles other than `.git`), returning up to `max_files` regular files paired
+/// with their owning root directory plus whether the cap was reached.
+pub fn collect_local_files(roots: &[PathBuf], max_files: usize) -> (Vec<CollectedFile>, bool) {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    if roots.is_empty() || max_files == 0 {
+        return (Vec::new(), false);
+    }
+
+    let results = Mutex::new(Vec::new());
+    let count = AtomicUsize::new(0);
+    let truncated = AtomicBool::new(false);
+
+    for root in roots {
+        if truncated.load(Ordering::Relaxed) {
+            break;
+        }
+        if !root.is_dir() {
+            continue;
+        }
+
+        let mut builder = WalkBuilder::new(root);
+        builder
+            .hidden(false)
+            .filter_entry(|entry| !(entry.depth() > 0 && entry.file_name() == ".git"));
+
+        struct BatchFlusher<'a> {
+            results: &'a Mutex<Vec<CollectedFile>>,
+            batch: Vec<CollectedFile>,
+        }
+
+        impl Drop for BatchFlusher<'_> {
+            fn drop(&mut self) {
+                if !self.batch.is_empty()
+                    && let Ok(mut guard) = self.results.lock()
+                {
+                    guard.append(&mut self.batch);
+                }
+            }
+        }
+
+        let root_ref = root.as_path();
+        builder.build_parallel().run(|| {
+            let count = &count;
+            let truncated = &truncated;
+            let mut flusher = BatchFlusher {
+                results: &results,
+                batch: Vec::new(),
+            };
+
+            Box::new(move |entry| {
+                if count.load(Ordering::Relaxed) >= max_files {
+                    truncated.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+
+                let Ok(entry) = entry else {
+                    return WalkState::Continue;
+                };
+
+                if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+                    return WalkState::Continue;
+                }
+
+                let Ok(rel) = entry.path().strip_prefix(root_ref) else {
+                    return WalkState::Continue;
+                };
+                let relative_path = rel.to_string_lossy().replace('\\', "/");
+                if relative_path.is_empty() {
+                    return WalkState::Continue;
+                }
+
+                let prev = count.fetch_add(1, Ordering::Relaxed);
+                if prev >= max_files {
+                    truncated.store(true, Ordering::Relaxed);
+                    return WalkState::Quit;
+                }
+
+                flusher.batch.push(CollectedFile {
+                    root: root_ref.to_path_buf(),
+                    relative_path,
+                });
+
+                if flusher.batch.len() >= 256
+                    && let Ok(mut guard) = flusher.results.lock()
+                {
+                    guard.append(&mut flusher.batch);
+                }
+
+                WalkState::Continue
+            })
+        });
+    }
+
+    let mut collected = results.into_inner().unwrap_or_default();
+    collected.truncate(max_files);
+    (collected, truncated.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[path = "search_tests.rs"]
+mod tests;
