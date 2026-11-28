@@ -15,10 +15,15 @@ fn local_only_policy_disables_cloud_ai_and_updater_flags_and_keeps_local_termina
         FeatureFlag::ForceLogin,
         FeatureFlag::AgentOnboarding,
         FeatureFlag::OzLaunchModal,
+        FeatureFlag::AvatarInTabBar,
+        FeatureFlag::AgentManagementView,
+        FeatureFlag::AgentViewConversationListView,
         FeatureFlag::Ligatures,
         FeatureFlag::SettingsFile,
         FeatureFlag::KittyKeyboardProtocol,
         FeatureFlag::OscHyperlinks,
+        FeatureFlag::HOANotifications,
+        FeatureFlag::CLIAgentRichInput,
     ]);
 
     apply_local_only_feature_policy(&mut flags);
@@ -28,6 +33,8 @@ fn local_only_policy_disables_cloud_ai_and_updater_flags_and_keeps_local_termina
     assert!(flags.contains(&FeatureFlag::SettingsFile));
     assert!(flags.contains(&FeatureFlag::KittyKeyboardProtocol));
     assert!(flags.contains(&FeatureFlag::OscHyperlinks));
+    assert!(flags.contains(&FeatureFlag::HOANotifications));
+    assert!(flags.contains(&FeatureFlag::CLIAgentRichInput));
 
     for disabled in [
         FeatureFlag::Autoupdate,
@@ -42,6 +49,9 @@ fn local_only_policy_disables_cloud_ai_and_updater_flags_and_keeps_local_termina
         FeatureFlag::ForceLogin,
         FeatureFlag::AgentOnboarding,
         FeatureFlag::OzLaunchModal,
+        FeatureFlag::AvatarInTabBar,
+        FeatureFlag::AgentManagementView,
+        FeatureFlag::AgentViewConversationListView,
     ] {
         assert!(
             !flags.contains(&disabled),

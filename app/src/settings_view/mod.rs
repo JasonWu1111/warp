@@ -365,6 +365,34 @@ impl Display for SettingsSection {
 }
 
 impl SettingsSection {
+    /// Whether this settings section is applicable in local-only mode.
+    fn is_available_in_local_only(self) -> bool {
+        match self {
+            Self::About
+            | Self::Appearance
+            | Self::Features
+            | Self::Keybindings
+            | Self::Privacy
+            | Self::Scripting
+            | Self::Warpify
+            | Self::ThirdPartyCLIAgents
+            | Self::EditorAndCodeReview => true,
+            Self::Account
+            | Self::BillingAndUsage
+            | Self::Referrals
+            | Self::SharedBlocks
+            | Self::Teams
+            | Self::WarpDrive
+            | Self::WarpAgent
+            | Self::AgentProfiles
+            | Self::AgentMCPServers
+            | Self::Knowledge
+            | Self::CodeIndexing
+            | Self::CloudEnvironments
+            | Self::WarpCloudAgentAPIKeys => false,
+        }
+    }
+
     /// Stable identifier for this section, used everywhere the section leaves
     /// the process: the SQLite session-restore key and the
     /// `surface.settings.open --page` warpctrl vocabulary.
@@ -1405,63 +1433,94 @@ impl SettingsView {
 
         // Build sidebar nav items. Umbrellas group their subpages here and
         // nowhere else, so this list is the only place membership is declared.
-        let mut nav_items = vec![
-            SettingsNavItem::Page(SettingsSection::Account),
-            SettingsNavItem::Umbrella(SettingsUmbrella::new(
-                "Agents",
-                vec![
-                    SettingsSection::WarpAgent,
-                    SettingsSection::AgentProfiles,
-                    SettingsSection::AgentMCPServers,
-                    SettingsSection::Knowledge,
-                    SettingsSection::ThirdPartyCLIAgents,
-                ],
-            )),
-            SettingsNavItem::Page(SettingsSection::BillingAndUsage),
-            SettingsNavItem::Umbrella(SettingsUmbrella::new(
-                "Code",
-                vec![
-                    SettingsSection::CodeIndexing,
-                    SettingsSection::EditorAndCodeReview,
-                ],
-            )),
-            SettingsNavItem::Umbrella(SettingsUmbrella::new(
-                "Cloud platform",
-                vec![
-                    SettingsSection::CloudEnvironments,
-                    SettingsSection::WarpCloudAgentAPIKeys,
-                ],
-            )),
-            SettingsNavItem::Page(SettingsSection::Teams),
-            SettingsNavItem::Page(SettingsSection::Appearance),
-            SettingsNavItem::Page(SettingsSection::Features),
-            SettingsNavItem::Page(SettingsSection::Keybindings),
-            SettingsNavItem::Page(SettingsSection::Warpify),
-            SettingsNavItem::Page(SettingsSection::Referrals),
-            SettingsNavItem::Page(SettingsSection::SharedBlocks),
-            SettingsNavItem::Page(SettingsSection::WarpDrive),
-            SettingsNavItem::Page(SettingsSection::Privacy),
-            SettingsNavItem::Page(SettingsSection::About),
-        ];
-
-        if FeatureFlag::WarpControlCli.is_enabled() {
-            let shared_blocks_index = nav_items
-                .iter()
-                .position(|item| {
-                    matches!(item, SettingsNavItem::Page(SettingsSection::SharedBlocks))
-                })
-                .unwrap_or(nav_items.len());
-            nav_items.insert(
-                shared_blocks_index,
-                SettingsNavItem::Page(SettingsSection::Scripting),
-            );
-        }
-
-        let initial_page = match page {
-            Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
-                SettingsSection::Account
+        let mut nav_items = if ChannelState::is_local_only() {
+            let mut items = vec![
+                SettingsNavItem::Page(SettingsSection::Appearance),
+                SettingsNavItem::Page(SettingsSection::Features),
+                SettingsNavItem::Page(SettingsSection::Keybindings),
+                SettingsNavItem::Page(SettingsSection::ThirdPartyCLIAgents),
+                SettingsNavItem::Page(SettingsSection::EditorAndCodeReview),
+                SettingsNavItem::Page(SettingsSection::Warpify),
+            ];
+            if FeatureFlag::WarpControlCli.is_enabled() {
+                items.push(SettingsNavItem::Page(SettingsSection::Scripting));
             }
-            other => other.unwrap_or_default(),
+            items.push(SettingsNavItem::Page(SettingsSection::Privacy));
+            items.push(SettingsNavItem::Page(SettingsSection::About));
+            items
+        } else {
+            let mut items = vec![
+                SettingsNavItem::Page(SettingsSection::Account),
+                SettingsNavItem::Umbrella(SettingsUmbrella::new(
+                    "Agents",
+                    vec![
+                        SettingsSection::WarpAgent,
+                        SettingsSection::AgentProfiles,
+                        SettingsSection::AgentMCPServers,
+                        SettingsSection::Knowledge,
+                        SettingsSection::ThirdPartyCLIAgents,
+                    ],
+                )),
+                SettingsNavItem::Page(SettingsSection::BillingAndUsage),
+                SettingsNavItem::Umbrella(SettingsUmbrella::new(
+                    "Code",
+                    vec![
+                        SettingsSection::CodeIndexing,
+                        SettingsSection::EditorAndCodeReview,
+                    ],
+                )),
+                SettingsNavItem::Umbrella(SettingsUmbrella::new(
+                    "Cloud platform",
+                    vec![
+                        SettingsSection::CloudEnvironments,
+                        SettingsSection::WarpCloudAgentAPIKeys,
+                    ],
+                )),
+                SettingsNavItem::Page(SettingsSection::Teams),
+                SettingsNavItem::Page(SettingsSection::Appearance),
+                SettingsNavItem::Page(SettingsSection::Features),
+                SettingsNavItem::Page(SettingsSection::Keybindings),
+                SettingsNavItem::Page(SettingsSection::Warpify),
+                SettingsNavItem::Page(SettingsSection::Referrals),
+                SettingsNavItem::Page(SettingsSection::SharedBlocks),
+                SettingsNavItem::Page(SettingsSection::WarpDrive),
+                SettingsNavItem::Page(SettingsSection::Privacy),
+                SettingsNavItem::Page(SettingsSection::About),
+            ];
+
+            if FeatureFlag::WarpControlCli.is_enabled() {
+                let shared_blocks_index = items
+                    .iter()
+                    .position(|item| {
+                        matches!(item, SettingsNavItem::Page(SettingsSection::SharedBlocks))
+                    })
+                    .unwrap_or(items.len());
+                items.insert(
+                    shared_blocks_index,
+                    SettingsNavItem::Page(SettingsSection::Scripting),
+                );
+            }
+            items
+        };
+
+        let initial_page = if ChannelState::is_local_only() {
+            match page {
+                Some(section)
+                    if section.is_available_in_local_only()
+                        && (section != SettingsSection::Scripting
+                            || FeatureFlag::WarpControlCli.is_enabled()) =>
+                {
+                    section
+                }
+                _ => SettingsSection::Appearance,
+            }
+        } else {
+            match page {
+                Some(SettingsSection::Scripting) if !FeatureFlag::WarpControlCli.is_enabled() => {
+                    SettingsSection::Account
+                }
+                other => other.unwrap_or_default(),
+            }
         };
 
         // Auto-expand the umbrella if the initial page is one of its subpages.
@@ -2112,6 +2171,9 @@ impl SettingsView {
     }
 
     fn should_render_page(&self, settings_page: &SettingsPage, app: &AppContext) -> bool {
+        if ChannelState::is_local_only() && !settings_page.section.is_available_in_local_only() {
+            return false;
+        }
         match &settings_page.view_handle {
             SettingsPageViewHandle::Main(v) => v.as_ref(app).should_render(app),
             SettingsPageViewHandle::Teams(v) => v.as_ref(app).should_render(app),

@@ -624,6 +624,9 @@ impl AuthManager {
     /// Persists (or removes) the current user and credentials to/from secure storage,
     /// based on the current auth state.
     fn persist(&self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         match self.auth_state.persist_action() {
             PersistAction::Persist(persisted_user) => {
                 if persisted_user.auth_tokens.refresh_token.is_empty() {

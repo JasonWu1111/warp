@@ -16758,7 +16758,8 @@ impl Input {
     }
 
     pub fn should_show_universal_developer_input(&self, app: &AppContext) -> bool {
-        InputSettings::as_ref(app).is_universal_developer_input_enabled(app)
+        !ChannelState::is_local_only()
+            && InputSettings::as_ref(app).is_universal_developer_input_enabled(app)
     }
 
     pub(crate) fn is_voltron_open(&self) -> bool {
