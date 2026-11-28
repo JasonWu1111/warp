@@ -2080,11 +2080,11 @@ impl TuiTerminalSessionView {
             },
         );
 
-        // Trigger the changelog fetch once at startup so `TuiZeroStateView`
-        // has data to display.  The re-render subscription lives in the view.
-        ChangelogModel::handle(ctx).update(ctx, |changelog, ctx| {
-            changelog.check_for_changelog(ChangelogRequestType::WindowLaunch, ctx);
-        });
+        if FeatureFlag::Changelog.is_enabled() && !ChannelState::is_local_only() {
+            ChangelogModel::handle(ctx).update(ctx, |changelog, ctx| {
+                changelog.check_for_changelog(ChangelogRequestType::WindowLaunch, ctx);
+            });
+        }
 
         // Bridge shared shell-tool executor events into terminal-manager PTY intents.
         let shell_command_executor = action_model.as_ref(ctx).shell_command_executor(ctx);

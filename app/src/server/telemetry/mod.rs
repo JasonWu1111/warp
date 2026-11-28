@@ -163,6 +163,10 @@ impl TelemetryApi {
         settings_snapshot: PrivacySettingsSnapshot,
         path: impl AsRef<Path>,
     ) -> Result<()> {
+        if ChannelState::is_local_only() {
+            return Ok(());
+        }
+
         if settings_snapshot.should_disable_telemetry() {
             log::info!("Not writing queued events to disk because telemetry is disabled.");
             return Result::Ok(());
@@ -242,6 +246,10 @@ impl TelemetryApi {
         settings_snapshot: PrivacySettingsSnapshot,
     ) -> impl Future<Output = Result<()>> + '_ {
         let work = async move {
+            if !ChannelState::is_telemetry_available() || ChannelState::is_local_only() {
+                return Ok(());
+            }
+
             if settings_snapshot.should_disable_telemetry() {
                 log::info!("Not sending telemetry event because telemetry is disabled.");
                 return Result::Ok(());
@@ -250,6 +258,10 @@ impl TelemetryApi {
             #[cfg(not(target_family = "wasm"))]
             if FeatureFlag::SendTelemetryToFile.is_enabled() {
                 self.persist_events_to_telemetry_log_file(vec![event.clone()])?;
+            }
+
+            if !ChannelState::is_telemetry_available() || ChannelState::is_local_only() {
+                return Result::Ok(());
             }
 
             if !(ChannelState::is_release_bundle()
@@ -308,6 +320,10 @@ impl TelemetryApi {
     ) -> Result<()> {
         if messages.is_empty() {
             log::debug!("Dropping empty RudderStack telemetry batch");
+            return Ok(());
+        }
+
+        if !ChannelState::is_telemetry_available() || ChannelState::is_local_only() {
             return Ok(());
         }
 

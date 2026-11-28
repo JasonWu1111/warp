@@ -249,9 +249,8 @@ impl FileMCPWatcher {
         watcher
     }
 
-    /// A watcher with no filesystem subscriptions and no owed scans, so tests can feed
-    /// consumers a deterministic event sequence.
-    #[cfg(test)]
+    /// A watcher with no filesystem subscriptions and no owed scans, used in local-only builds
+    /// and tests.
     pub(crate) fn new_inert() -> Self {
         Self {
             file_mcp_tx: async_channel::unbounded().0,

@@ -19,7 +19,17 @@ fn enabled_features() -> HashSet<FeatureFlag> {
 
     // Enable flags for release builds, if appropriate.
     if ChannelState::is_release_bundle() {
-        flags.extend(RELEASE_FLAGS);
+        if ChannelState::is_local_only() {
+            flags.extend([
+                FeatureFlag::ImeMarkedText,
+                #[cfg(not(windows))]
+                FeatureFlag::SshRemoteServer,
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                FeatureFlag::DragTabsToWindows,
+            ]);
+        } else {
+            flags.extend(RELEASE_FLAGS);
+        }
     }
 
     flags.extend([
@@ -551,5 +561,100 @@ fn enabled_features() -> HashSet<FeatureFlag> {
         FeatureFlag::AcpHarness,
     ]);
 
+    if ChannelState::is_local_only() {
+        apply_local_only_feature_policy(&mut flags);
+    }
+
     flags
 }
+
+fn apply_local_only_feature_policy(flags: &mut HashSet<FeatureFlag>) {
+    const LOCAL_ONLY_DISABLED_FLAGS: &[FeatureFlag] = &[
+        FeatureFlag::Autoupdate,
+        FeatureFlag::Changelog,
+        FeatureFlag::CrashReporting,
+        FeatureFlag::CocoaSentry,
+        FeatureFlag::LogExpensiveFramesInSentry,
+        FeatureFlag::RecordAppActiveEvents,
+        FeatureFlag::WithSandboxTelemetry,
+        FeatureFlag::ForceLogin,
+        FeatureFlag::AgentOnboarding,
+        FeatureFlag::AccountFirstOnboarding,
+        FeatureFlag::HOAOnboardingFlow,
+        FeatureFlag::GetStartedTab,
+        FeatureFlag::ViewingSharedSessions,
+        FeatureFlag::CreatingSharedSessions,
+        FeatureFlag::SessionSharingAcls,
+        FeatureFlag::SharedWithMe,
+        FeatureFlag::AgentMode,
+        FeatureFlag::AgentView,
+        FeatureFlag::AgentModeWorkflows,
+        FeatureFlag::AIRules,
+        FeatureFlag::FullSourceCodeEmbedding,
+        FeatureFlag::RemoteCodebaseIndexing,
+        FeatureFlag::CodebaseIndexPersistence,
+        FeatureFlag::CrossRepoContext,
+        FeatureFlag::McpServer,
+        FeatureFlag::McpOauth,
+        FeatureFlag::FileBasedMcp,
+        FeatureFlag::WellKnownMcpIds,
+        FeatureFlag::ManagedMcpCredentialRefresh,
+        FeatureFlag::FactoryMcp,
+        FeatureFlag::PreviewUrlsMcp,
+        FeatureFlag::ScheduledAmbientAgents,
+        FeatureFlag::AmbientAgentsCommandLine,
+        FeatureFlag::AmbientAgentsImageUpload,
+        FeatureFlag::AmbientAgentsRTC,
+        FeatureFlag::CloudEnvironments,
+        FeatureFlag::CloudRunners,
+        FeatureFlag::CloudAgentRunners,
+        FeatureFlag::CloudAgentExecutionConfig,
+        FeatureFlag::CloudConversations,
+        FeatureFlag::CloudMode,
+        FeatureFlag::CloudModeFromLocalSession,
+        FeatureFlag::CloudModeImageContext,
+        FeatureFlag::CloudModeSetupV2,
+        FeatureFlag::CloudModeInputV2,
+        FeatureFlag::OzHandoff,
+        FeatureFlag::HandoffLocalCloud,
+        FeatureFlag::HandoffCloudCloud,
+        FeatureFlag::OzPlatformSkills,
+        FeatureFlag::OzIdentityFederation,
+        FeatureFlag::OzLaunchModal,
+        FeatureFlag::OpenWarpLaunchModal,
+        FeatureFlag::OrchestrationLaunchModal,
+        FeatureFlag::AgentCliLaunchModal,
+        FeatureFlag::CodeLaunchModal,
+        FeatureFlag::AgentTips,
+        FeatureFlag::BundledSkills,
+        FeatureFlag::ListSkills,
+        FeatureFlag::GlobalAIAnalyticsBanner,
+        FeatureFlag::GlobalAIAnalyticsCollection,
+        FeatureFlag::UsageBasedPricing,
+        FeatureFlag::BillingAndUsagePageV2,
+        FeatureFlag::CreditEquivalentBillingUsage,
+        FeatureFlag::SuperGrok,
+        FeatureFlag::ChatGPTSubscription,
+        FeatureFlag::GeminiEnterprise,
+        FeatureFlag::PredictAMQueries,
+        FeatureFlag::PromptSuggestionsViaMAA,
+        FeatureFlag::DriveObjectsAsContext,
+        FeatureFlag::WarpManagedSecrets,
+        FeatureFlag::AgentModeComputerUse,
+        FeatureFlag::BackgroundComputerUse,
+        FeatureFlag::LocalComputerUse,
+        FeatureFlag::ComputerUseMcp,
+        FeatureFlag::PeriodicHandoffCheckpoints,
+        FeatureFlag::FactorySkillReferences,
+        FeatureFlag::VideoRecording,
+        FeatureFlag::WindowsVideoRecording,
+    ];
+    for flag in LOCAL_ONLY_DISABLED_FLAGS {
+        flags.remove(flag);
+    }
+    flags.insert(FeatureFlag::SkipFirebaseAnonymousUser);
+}
+
+#[cfg(test)]
+#[path = "features_tests.rs"]
+mod tests;

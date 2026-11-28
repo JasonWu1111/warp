@@ -13,6 +13,10 @@ impl SkillManager {
         Self {}
     }
 
+    pub fn new_inert() -> Self {
+        Self {}
+    }
+
     pub fn get_skills_for_working_directory(
         &self,
         _working_directory: Option<&LocalOrRemotePath>,

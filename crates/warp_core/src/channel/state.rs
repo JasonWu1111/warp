@@ -50,6 +50,7 @@ impl ChannelState {
                 autoupdate_config: None,
                 crash_reporting_config: None,
                 mcp_static_config: None,
+                local_only: false,
             },
         }
     }
@@ -204,6 +205,15 @@ impl ChannelState {
     /// reporting should be hidden since the toggle has no effect.
     pub fn is_crash_reporting_available() -> bool {
         CHANNEL_STATE.lock().config.crash_reporting_config.is_some()
+    }
+
+    pub fn is_autoupdate_available() -> bool {
+        CHANNEL_STATE.lock().config.autoupdate_config.is_some()
+    }
+
+    /// Returns whether this build runs strictly as a local terminal without Warp cloud services.
+    pub fn is_local_only() -> bool {
+        CHANNEL_STATE.lock().config.local_only
     }
 
     pub fn releases_base_url() -> Cow<'static, str> {

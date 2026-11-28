@@ -108,6 +108,9 @@ pub enum PersistedDataScope {
     /// The GUI app: everything, including window/tab/block session
     /// restoration and command history.
     Full,
+    /// Local-only GUI app: window/tab/block session restoration, command history, and local
+    /// projects/ignored suggestions, skipping cloud, team, AI, and MCP tables.
+    LocalTerminalOnly,
     /// The `warp-tui` front-end: command history, cloud objects, user profiles,
     /// and agent/conversation state, but no GUI session restoration or pending
     /// object actions.
@@ -119,25 +122,41 @@ pub enum PersistedDataScope {
 impl PersistedDataScope {
     /// Window/tab/pane snapshots and restored blocks.
     fn session_restoration(self) -> bool {
-        matches!(self, PersistedDataScope::Full)
+        matches!(
+            self,
+            PersistedDataScope::Full | PersistedDataScope::LocalTerminalOnly
+        )
     }
 
     /// Shell-command history consumed by both interactive front-ends.
     fn command_history(self) -> bool {
         matches!(
             self,
-            PersistedDataScope::Full | PersistedDataScope::TuiFrontend
+            PersistedDataScope::Full
+                | PersistedDataScope::LocalTerminalOnly
+                | PersistedDataScope::TuiFrontend
         )
     }
 
     /// User profiles used to identify cloud-object creators in both interactive frontends.
     fn user_profiles(self) -> bool {
-        self != PersistedDataScope::CodebaseIndicesOnly
+        matches!(
+            self,
+            PersistedDataScope::Full | PersistedDataScope::TuiFrontend
+        )
     }
 
     /// Pending object actions, which only the GUI consumes.
     fn gui_only_data(self) -> bool {
         matches!(self, PersistedDataScope::Full)
+    }
+
+    /// Cloud objects, workspaces/teams, experiments, AI history, codebase indices, and MCP data.
+    fn cloud_and_ai_data(self) -> bool {
+        matches!(
+            self,
+            PersistedDataScope::Full | PersistedDataScope::TuiFrontend
+        )
     }
 }
 

@@ -10,6 +10,7 @@ use warpui::{Entity, ModelContext, SingletonEntity};
 
 use super::ServerExperiment;
 use crate::GlobalResourceHandlesProvider;
+use crate::channel::ChannelState;
 use crate::persistence::ModelEvent;
 
 /// A global model for maintaining server-side experiment state.
@@ -38,6 +39,10 @@ impl ServerExperiments {
         incoming: Vec<ServerExperiment>,
         ctx: &mut ModelContext<Self>,
     ) {
+        if ChannelState::is_local_only() {
+            return;
+        }
+
         // Dedup the set of experiments.
         let incoming = HashSet::from_iter(incoming);
 

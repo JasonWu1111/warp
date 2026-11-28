@@ -624,11 +624,14 @@ impl LaunchMode {
     /// CLI, proxy, TUI) would otherwise contend for the fixed port.
     #[cfg_attr(target_family = "wasm", allow(dead_code))]
     fn should_start_local_http_server(&self) -> bool {
-        self.is_gui()
+        !ChannelState::is_local_only() && self.is_gui()
     }
 
     /// Returns `true` if this process can build and sync codebase indices.
     fn supports_indexing(&self) -> bool {
+        if ChannelState::is_local_only() {
+            return false;
+        }
         match self {
             LaunchMode::CommandLine { command, .. } => {
                 // A pre-warmed sandbox indexes its repositories during preparation, so the
@@ -1729,6 +1732,9 @@ pub(crate) fn initialize_app(
         LaunchMode::RemoteServerDaemon { .. } => {
             persistence::PersistedDataScope::CodebaseIndicesOnly
         }
+        LaunchMode::App { .. } if ChannelState::is_local_only() => {
+            persistence::PersistedDataScope::LocalTerminalOnly
+        }
         LaunchMode::App { .. }
         | LaunchMode::CommandLine { .. }
         | LaunchMode::RemoteServerProxy
@@ -2098,7 +2104,7 @@ pub(crate) fn initialize_app(
                 crash_recovery.on_frame_drawn(window_id, ctx);
             });
         })
-    } else {
+    } else if !ChannelState::is_local_only() && ChannelState::is_telemetry_available() {
         // If the app was opened while logged out, record an event for measuring new users.
         // This is sent immediately in case they quit the app on the signup screen.
         send_telemetry_sync_from_app_ctx!(TelemetryEvent::LoggedOutStartup, ctx);
@@ -2111,20 +2117,24 @@ pub(crate) fn initialize_app(
     #[cfg(not(target_family = "wasm"))]
     {
         ctx.add_singleton_model(DirectoryWatcher::new);
-        // Register the skill provider directories as force-included paths so
-        // the gitignore-pruning watch descend filter still watches gitignored
-        // skill directories (e.g. `.agents/skills`) for `Repository`
-        // subscribers (LSP, MCP). Registered before any repository begins
-        // watching so it gates descent on the very first registration.
-        DirectoryWatcher::handle(ctx).update(ctx, |watcher, _| {
-            watcher.register_force_included_paths(
-                ::ai::skills::SKILL_PROVIDER_DEFINITIONS
-                    .iter()
-                    .map(|provider| provider.skills_path.clone()),
-            );
-        });
+        if !ChannelState::is_local_only() {
+            // Register the skill provider directories as force-included paths so
+            // the gitignore-pruning watch descend filter still watches gitignored
+            // skill directories (e.g. `.agents/skills`) for `Repository`
+            // subscribers (LSP, MCP). Registered before any repository begins
+            // watching so it gates descent on the very first registration.
+            DirectoryWatcher::handle(ctx).update(ctx, |watcher, _| {
+                watcher.register_force_included_paths(
+                    ::ai::skills::SKILL_PROVIDER_DEFINITIONS
+                        .iter()
+                        .map(|provider| provider.skills_path.clone()),
+                );
+            });
+        }
         ctx.add_singleton_model(|_| DetectedRepositories::default());
-        if let Some(home_dir) = dirs::home_dir() {
+        if ChannelState::is_local_only() {
+            ctx.add_singleton_model(HomeDirectoryWatcher::new_inert);
+        } else if let Some(home_dir) = dirs::home_dir() {
             ctx.add_singleton_model(|ctx| HomeDirectoryWatcher::new(home_dir, ctx));
         } else {
             log::info!("Home directory not found; skipping HomeDirectoryWatcher registration");
@@ -2148,18 +2158,20 @@ pub(crate) fn initialize_app(
             } else {
                 RepoMetadataModel::new(ctx)
             };
-            model.register_force_included_paths(
-                ::ai::skills::SKILL_PROVIDER_DEFINITIONS
-                    .iter()
-                    .map(|provider| provider.skills_path.clone()),
-                ctx,
-            );
-            model.set_project_skill_provider_paths(
-                ::ai::skills::SKILL_PROVIDER_DEFINITIONS
-                    .iter()
-                    .map(|provider| provider.skills_path.clone()),
-                ctx,
-            );
+            if !ChannelState::is_local_only() {
+                model.register_force_included_paths(
+                    ::ai::skills::SKILL_PROVIDER_DEFINITIONS
+                        .iter()
+                        .map(|provider| provider.skills_path.clone()),
+                    ctx,
+                );
+                model.set_project_skill_provider_paths(
+                    ::ai::skills::SKILL_PROVIDER_DEFINITIONS
+                        .iter()
+                        .map(|provider| provider.skills_path.clone()),
+                    ctx,
+                );
+            }
 
             // Subscribe to RemoteServerManager push events so that remote repo
             // metadata snapshots and incremental updates populate the remote
@@ -2464,7 +2476,11 @@ pub(crate) fn initialize_app(
         .unwrap_or(&[]);
 
     // FileMCPWatcher must be registered before FileBasedMCPManager, which subscribes to it.
-    ctx.add_singleton_model(FileMCPWatcher::new);
+    if ChannelState::is_local_only() {
+        ctx.add_singleton_model(|_| FileMCPWatcher::new_inert());
+    } else {
+        ctx.add_singleton_model(FileMCPWatcher::new);
+    }
     ctx.add_singleton_model(FileBasedMCPManager::new);
 
     // TemplatableMCPServerManager must be registered after UpdateManager and MCPServerManager so it can migrate legacy MCPs on start up
@@ -2483,7 +2499,11 @@ pub(crate) fn initialize_app(
     ctx.add_singleton_model(MCPGalleryManager::new);
 
     // SkillManager is used to cache SKILL.md files for all active terminal views and their working directories
-    ctx.add_singleton_model(SkillManager::new);
+    if ChannelState::is_local_only() {
+        ctx.add_singleton_model(|_| SkillManager::new_inert());
+    } else {
+        ctx.add_singleton_model(SkillManager::new);
+    }
 
     // CloudViewModel subscribes to UpdateManager so that it can be notified when objects are
     // created on the server.
@@ -2712,9 +2732,11 @@ pub(crate) fn initialize_app(
         )
     });
 
-    // Index global rules (e.g. ~/.agents/AGENTS.md) on a background task so
-    // they are available to subsequent agent queries.
-    ProjectContextModel::handle(ctx).update(ctx, |me, ctx| me.index_global_rules(ctx));
+    if !ChannelState::is_local_only() {
+        // Index global rules (e.g. ~/.agents/AGENTS.md) on a background task so
+        // they are available to subsequent agent queries.
+        ProjectContextModel::handle(ctx).update(ctx, |me, ctx| me.index_global_rules(ctx));
+    }
     #[cfg(all(not(target_family = "wasm"), feature = "local_fs"))]
     {
         ctx.add_singleton_model(ai::remote_agent_context::RemoteAgentContext::new);

@@ -138,7 +138,11 @@ impl AutoupdateState {
         if self.polling_started {
             return;
         }
-        if FeatureFlag::Autoupdate.is_enabled() && AppExecutionMode::as_ref(ctx).can_autoupdate() {
+        if FeatureFlag::Autoupdate.is_enabled()
+            && AppExecutionMode::as_ref(ctx).can_autoupdate()
+            && ChannelState::is_autoupdate_available()
+            && !ChannelState::is_local_only()
+        {
             log::info!("Starting autoupdate polling loop");
             self.polling_started = true;
             // Initiate the polling loop.
@@ -773,6 +777,17 @@ async fn fetch_version(
     update_id: &str,
     server_api: Arc<ServerApi>,
 ) -> Result<VersionInfo> {
+    if matches!(
+        channel,
+        Channel::Integration | Channel::Local | Channel::Oss
+    ) || !ChannelState::is_autoupdate_available()
+        || ChannelState::is_local_only()
+    {
+        anyhow::bail!(
+            "Local, integration, and open-source channel binaries don't support autoupdate"
+        );
+    }
+
     let versions = fetch_channel_versions(update_id, server_api.clone(), false, is_daily).await?;
 
     let channel_version = match channel {

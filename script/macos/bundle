@@ -511,13 +511,17 @@ elif [[ "$ARTIFACT" == tui ]]; then
     oss) WARP_BIN="warp-tui-oss" ;;
     *) WARP_BIN="warp-tui-$RELEASE_CHANNEL" ;;
   esac
-  WARP_TUI_FEATURES="release_bundle,standalone,voice_input"
+  WARP_TUI_FEATURES="release_bundle,standalone"
   if [[ "$RELEASE_CHANNEL" != "oss" ]]; then
-    WARP_TUI_FEATURES="$WARP_TUI_FEATURES,crash_reporting"
+    WARP_TUI_FEATURES="$WARP_TUI_FEATURES,voice_input,crash_reporting"
   fi
 elif [[ "$ARTIFACT" == app ]]; then
-  # All channels ship the v3 classifier and v2 heuristic.
-  FEATURES="$FEATURES,gui,nld_classifier_v3,nld_heuristic_v2"
+  if [[ "$RELEASE_CHANNEL" == "oss" ]]; then
+    FEATURES="$FEATURES,gui"
+  else
+    # All first-party channels ship the v3 classifier and v2 heuristic.
+    FEATURES="$FEATURES,gui,nld_classifier_v3,nld_heuristic_v2"
+  fi
 fi
 
 # A universal binary always has a native slice, so it is unaffected by the

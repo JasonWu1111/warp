@@ -85,6 +85,30 @@ pub struct OneTimeModalModel {
 
 impl OneTimeModalModel {
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
+        let auto_handoff_sleep_modal_closed = Condition::new();
+        auto_handoff_sleep_modal_closed.set();
+
+        if ChannelState::is_local_only() {
+            return Self {
+                is_build_plan_migration_modal_open: false,
+                is_oz_launch_modal_open: false,
+                is_openwarp_launch_modal_open: false,
+                is_orchestration_launch_modal_open: false,
+                is_agent_cli_launch_modal_open: false,
+                is_auto_handoff_sleep_modal_open: false,
+                auto_handoff_sleep_modal_closed,
+                is_free_ai_removal_modal_open: false,
+                is_hoa_onboarding_open: false,
+                is_chatgpt_plan_modal_open: false,
+                is_onboarding_tutorial_active: false,
+                active_feature_intro: None,
+                has_completed_initial_modal_checks: true,
+                has_fetched_workspaces: false,
+                cloud_preferences_loaded_for: None,
+                target_window_id: None,
+            };
+        }
+
         // Subscribe to UserWorkspaces to detect when sunsetted_to_build_ts changes
         ctx.subscribe_to_model(
             &crate::workspaces::user_workspaces::UserWorkspaces::handle(ctx),
@@ -203,11 +227,6 @@ impl OneTimeModalModel {
                 }
             }
         });
-
-        // The auto-handoff sleep modal starts closed, so its close condition
-        // starts satisfied.
-        let auto_handoff_sleep_modal_closed = Condition::new();
-        auto_handoff_sleep_modal_closed.set();
 
         Self {
             is_build_plan_migration_modal_open: false,

@@ -10,6 +10,7 @@ use warpui::r#async::Timer;
 use warpui::{Entity, ModelContext, ModelHandle, RequestState, SingletonEntity};
 
 use super::update_manager::UpdateManager;
+use crate::channel::ChannelState;
 use crate::cloud_object::model::persistence::{CloudModel, CloudModelEvent};
 use crate::network::{NetworkStatus, NetworkStatusEvent, NetworkStatusKind};
 use crate::server::retry_strategies::LISTENER_RETRY_STRATEGY;
@@ -98,6 +99,10 @@ impl Listener {
             &NetworkStatus::handle(ctx),
             Self::handle_network_status_changed_event,
         );
+
+        if ChannelState::is_local_only() {
+            return listener;
+        }
 
         // To prevent creating unnecessary websockets, we only open a websocket if
         // - a user is known to be part of a team
@@ -233,6 +238,9 @@ impl Listener {
     }
 
     fn start_listener(&mut self, ctx: &mut ModelContext<Self>) {
+        if ChannelState::is_local_only() {
+            return;
+        }
         if !self.should_subscribe_to_updates {
             self.should_subscribe_to_updates = true;
             self.get_warp_drive_updates(ctx);

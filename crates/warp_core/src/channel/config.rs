@@ -25,6 +25,10 @@ pub struct ChannelConfig {
     pub crash_reporting_config: Option<CrashReportingConfig>,
     /// Configuration for statically-bundled MCP OAuth credentials.
     pub mcp_static_config: Option<McpStaticConfig>,
+    /// Disables Warp cloud backends, login/keychain prompts, telemetry, autoupdate, and built-in
+    /// AI background services so the build runs strictly as a local terminal.
+    #[serde(default)]
+    pub local_only: bool,
 }
 
 /// Configuration for GCP Identity-Aware Proxy authentication, present only on staging builds.
@@ -67,6 +71,19 @@ impl WarpServerConfig {
             iap_config: None,
         }
     }
+
+    /// Returns a black-hole server config (IANA TEST-NET-1 discard port) so no traffic is ever
+    /// routed to Warp or Firebase servers.
+    pub fn offline() -> Self {
+        Self {
+            server_root_url: "http://192.0.2.0:9".into(),
+            prewarmed_sandbox_control_url: None,
+            rtc_server_url: "ws://192.0.2.0:9/graphql/v2".into(),
+            session_sharing_server_url: None,
+            firebase_auth_api_key: "".into(),
+            iap_config: None,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -84,6 +101,13 @@ impl OzConfig {
     pub fn production() -> Self {
         Self {
             oz_root_url: "https://oz.warp.dev".into(),
+            workload_audience_url: None,
+        }
+    }
+
+    pub fn offline() -> Self {
+        Self {
+            oz_root_url: "http://192.0.2.0:9".into(),
             workload_audience_url: None,
         }
     }

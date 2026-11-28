@@ -51,10 +51,24 @@ pub struct SkillManager {
     is_cloud_environment: bool,
     cloud_working_dir: Option<LocalOrRemotePath>,
     #[allow(dead_code)]
-    skill_watcher: ModelHandle<SkillWatcher>, // Can't remove this or it'll get cleaned up after new()
+    skill_watcher: Option<ModelHandle<SkillWatcher>>, // Can't remove this or it'll get cleaned up after new()
 }
 
 impl SkillManager {
+    /// Creates an inert manager without filesystem watchers or bundled-skill scanning.
+    pub fn new_inert() -> Self {
+        Self {
+            directory_skills: HashMap::new(),
+            skills_by_path: HashMap::new(),
+            skills_by_name: HashMap::new(),
+            bundled_skills: BundledSkills::default(),
+            remote_home_directories: HashMap::new(),
+            is_cloud_environment: false,
+            cloud_working_dir: None,
+            skill_watcher: None,
+        }
+    }
+
     pub fn new(ctx: &mut ModelContext<Self>) -> Self {
         let (skill_watcher_tx, skill_watcher_rx) = async_channel::unbounded();
 
@@ -83,7 +97,7 @@ impl SkillManager {
             remote_home_directories: HashMap::new(),
             is_cloud_environment: false,
             cloud_working_dir: None,
-            skill_watcher,
+            skill_watcher: Some(skill_watcher),
         }
     }
 

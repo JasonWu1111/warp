@@ -46,6 +46,7 @@ pub fn main() -> Result<()> {
             crash_reporting_config: None,
             autoupdate_config: None,
             mcp_static_config: None,
+            local_only: false,
         },
     ));
 

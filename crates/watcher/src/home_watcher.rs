@@ -38,10 +38,15 @@ impl HomeDirectoryWatcher {
         Self { _watcher: watcher }
     }
 
-    /// Test-only constructor that uses a stub filesystem watcher with no background thread,
-    pub fn new_for_test(ctx: &mut ModelContext<Self>) -> Self {
+    /// Inert constructor that uses a stub filesystem watcher with no background thread.
+    pub fn new_inert(ctx: &mut ModelContext<Self>) -> Self {
         let watcher = ctx.add_model(|_| BulkFilesystemWatcher::new_for_test());
         Self { _watcher: watcher }
+    }
+
+    /// Test-only constructor that uses a stub filesystem watcher with no background thread,
+    pub fn new_for_test(ctx: &mut ModelContext<Self>) -> Self {
+        Self::new_inert(ctx)
     }
 
     /// Forwards filesystem events to home directory watcher subscribers.

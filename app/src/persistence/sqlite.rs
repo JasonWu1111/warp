@@ -2713,7 +2713,11 @@ fn read_sqlite_data(
         let restored_blocks = get_all_restored_blocks(conn)?;
 
         // Load active MCP servers from database
-        let running_mcp_servers = load_active_mcp_servers(conn)?;
+        let running_mcp_servers = if data_scope.cloud_and_ai_data() {
+            load_active_mcp_servers(conn)?
+        } else {
+            Vec::new()
+        };
 
         Some(AppState {
             windows: saved_windows,
@@ -2725,128 +2729,137 @@ fn read_sqlite_data(
         None
     };
 
-    let read_context = load_cloud_object_read_context(conn, current_user_id)?;
-    let mut cloud_objects: Vec<Box<dyn CloudObject>> = Vec::new();
-    cloud_objects.extend(
-        workflow_persistence::read_workflows(conn, &read_context)?
+    let (cloud_objects, workspaces, current_workspace_uid) = if data_scope.cloud_and_ai_data() {
+        let read_context = load_cloud_object_read_context(conn, current_user_id)?;
+        let mut cloud_objects: Vec<Box<dyn CloudObject>> = Vec::new();
+        cloud_objects.extend(
+            workflow_persistence::read_workflows(conn, &read_context)?
+                .into_iter()
+                .map(|workflow| Box::new(workflow) as Box<dyn CloudObject>),
+        );
+        cloud_objects.extend(
+            notebook_persistence::read_notebooks(conn, &read_context)?
+                .into_iter()
+                .map(|notebook| Box::new(notebook) as Box<dyn CloudObject>),
+        );
+        cloud_objects.extend(
+            folder_persistence::read_folders(conn, &read_context)?
+                .into_iter()
+                .map(|folder| Box::new(folder) as Box<dyn CloudObject>),
+        );
+        cloud_objects.extend(
+            generic_string_persistence::read_generic_string_objects(conn, &read_context)?
+                .into_iter()
+                .map(box_persisted_generic_string_object),
+        );
+
+        let db_teams: Vec<model::Team> = schema::teams::dsl::teams.load(conn)?;
+
+        let team_member_rows: Vec<model::TeamMemberRow> =
+            schema::team_members::dsl::team_members.load(conn)?;
+        let members_by_team_id: HashMap<i32, Vec<crate::workspaces::team::TeamMember>> =
+            team_member_rows
+                .into_iter()
+                .fold(HashMap::new(), |mut acc, row| {
+                    let member = crate::workspaces::team::TeamMember {
+                        uid: UserUid::new(&row.user_uid),
+                        email: row.email,
+                        role: serde_json::from_str(&row.role)
+                            .unwrap_or(crate::workspaces::team::MembershipRole::User),
+                        is_disabled: row.is_disabled,
+                    };
+                    acc.entry(row.team_id).or_default().push(member);
+                    acc
+                });
+
+        let team_settings_rows: Vec<model::TeamSetting> =
+            schema::team_settings::dsl::team_settings.load(conn)?;
+        let settings_by_team_id: HashMap<i32, String> = team_settings_rows
             .into_iter()
-            .map(|workflow| Box::new(workflow) as Box<dyn CloudObject>),
-    );
-    cloud_objects.extend(
-        notebook_persistence::read_notebooks(conn, &read_context)?
+            .map(|ts| (ts.team_id, ts.settings_json))
+            .collect();
+
+        let teams: Vec<TeamMetadata> = db_teams
             .into_iter()
-            .map(|notebook| Box::new(notebook) as Box<dyn CloudObject>),
-    );
-    cloud_objects.extend(
-        folder_persistence::read_folders(conn, &read_context)?
-            .into_iter()
-            .map(|folder| Box::new(folder) as Box<dyn CloudObject>),
-    );
-    cloud_objects.extend(
-        generic_string_persistence::read_generic_string_objects(conn, &read_context)?
-            .into_iter()
-            .map(box_persisted_generic_string_object),
-    );
+            .map(|team| {
+                let team_settings = settings_by_team_id
+                    .get(&team.id)
+                    .and_then(|json| serde_json::from_str(json).ok());
 
-    let db_teams: Vec<model::Team> = schema::teams::dsl::teams.load(conn)?;
+                let billing_metadata = team
+                    .billing_metadata_json
+                    .as_ref()
+                    .and_then(|json| serde_json::from_str(json).ok());
 
-    let team_member_rows: Vec<model::TeamMemberRow> =
-        schema::team_members::dsl::team_members.load(conn)?;
-    let members_by_team_id: HashMap<i32, Vec<crate::workspaces::team::TeamMember>> =
-        team_member_rows
-            .into_iter()
-            .fold(HashMap::new(), |mut acc, row| {
-                let member = crate::workspaces::team::TeamMember {
-                    uid: UserUid::new(&row.user_uid),
-                    email: row.email,
-                    role: serde_json::from_str(&row.role)
-                        .unwrap_or(crate::workspaces::team::MembershipRole::User),
-                    is_disabled: row.is_disabled,
-                };
-                acc.entry(row.team_id).or_default().push(member);
-                acc
-            });
+                let members = members_by_team_id.get(&team.id).cloned();
 
-    let team_settings_rows: Vec<model::TeamSetting> =
-        schema::team_settings::dsl::team_settings.load(conn)?;
-    let settings_by_team_id: HashMap<i32, String> = team_settings_rows
-        .into_iter()
-        .map(|ts| (ts.team_id, ts.settings_json))
-        .collect();
-
-    let teams: Vec<TeamMetadata> = db_teams
-        .into_iter()
-        .map(|team| {
-            let team_settings = settings_by_team_id
-                .get(&team.id)
-                .and_then(|json| serde_json::from_str(json).ok());
-
-            let billing_metadata = team
-                .billing_metadata_json
-                .as_ref()
-                .and_then(|json| serde_json::from_str(json).ok());
-
-            let members = members_by_team_id.get(&team.id).cloned();
-
-            let feature_model_choice = team
-                .feature_model_choice_json
-                .as_ref()
-                .and_then(|json| serde_json::from_str(json).ok());
-
-            TeamMetadata::from_local_cache(
-                ServerId::from_string_lossy(team.server_uid),
-                team.name,
-                team_settings,
-                billing_metadata,
-                members,
-                feature_model_choice,
-            )
-        })
-        .collect();
-
-    let workspace_teams: Vec<model::WorkspaceTeam> = schema::workspace_teams::dsl::workspace_teams
-        .load_iter::<model::WorkspaceTeam, DefaultLoadingMode>(conn)?
-        .filter_map(|workspace_team| workspace_team.ok())
-        .collect();
-
-    let workspaces: Vec<WorkspaceMetadata> = schema::workspaces::dsl::workspaces
-        .load_iter::<model::Workspace, DefaultLoadingMode>(conn)?
-        .filter_map(|workspace| {
-            workspace.ok().map(|workspace| {
-                let teams_for_workspace = workspace_teams
-                    .iter()
-                    .filter_map(|workspace_team| {
-                        if workspace_team.workspace_server_uid == workspace.server_uid {
-                            teams.iter().find(|team| {
-                                team.uid
-                                    == ServerId::from_string_lossy(&workspace_team.team_server_uid)
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                    .cloned()
-                    .collect();
-                let feature_model_choice = workspace
+                let feature_model_choice = team
                     .feature_model_choice_json
                     .as_ref()
                     .and_then(|json| serde_json::from_str(json).ok());
-                WorkspaceMetadata::from_local_cache(
-                    workspace.server_uid.into(),
-                    workspace.name,
-                    Some(teams_for_workspace),
+
+                TeamMetadata::from_local_cache(
+                    ServerId::from_string_lossy(team.server_uid),
+                    team.name,
+                    team_settings,
+                    billing_metadata,
+                    members,
                     feature_model_choice,
                 )
             })
-        })
-        .collect();
+            .collect();
 
-    let current_workspace_uid: Option<WorkspaceUid> = schema::workspaces::dsl::workspaces
-        .filter(schema::workspaces::dsl::is_selected.eq(true))
-        .select(schema::workspaces::dsl::server_uid)
-        .first::<String>(conn)
-        .optional()?
-        .map(|uid| uid.into());
+        let workspace_teams: Vec<model::WorkspaceTeam> =
+            schema::workspace_teams::dsl::workspace_teams
+                .load_iter::<model::WorkspaceTeam, DefaultLoadingMode>(conn)?
+                .filter_map(|workspace_team| workspace_team.ok())
+                .collect();
+
+        let workspaces: Vec<WorkspaceMetadata> = schema::workspaces::dsl::workspaces
+            .load_iter::<model::Workspace, DefaultLoadingMode>(conn)?
+            .filter_map(|workspace| {
+                workspace.ok().map(|workspace| {
+                    let teams_for_workspace = workspace_teams
+                        .iter()
+                        .filter_map(|workspace_team| {
+                            if workspace_team.workspace_server_uid == workspace.server_uid {
+                                teams.iter().find(|team| {
+                                    team.uid
+                                        == ServerId::from_string_lossy(
+                                            &workspace_team.team_server_uid,
+                                        )
+                                })
+                            } else {
+                                None
+                            }
+                        })
+                        .cloned()
+                        .collect();
+                    let feature_model_choice = workspace
+                        .feature_model_choice_json
+                        .as_ref()
+                        .and_then(|json| serde_json::from_str(json).ok());
+                    WorkspaceMetadata::from_local_cache(
+                        workspace.server_uid.into(),
+                        workspace.name,
+                        Some(teams_for_workspace),
+                        feature_model_choice,
+                    )
+                })
+            })
+            .collect();
+
+        let current_workspace_uid: Option<WorkspaceUid> = schema::workspaces::dsl::workspaces
+            .filter(schema::workspaces::dsl::is_selected.eq(true))
+            .select(schema::workspaces::dsl::server_uid)
+            .first::<String>(conn)
+            .optional()?
+            .map(|uid| uid.into());
+
+        (cloud_objects, workspaces, current_workspace_uid)
+    } else {
+        (Vec::new(), Vec::new(), None)
+    };
 
     // The GUI and TUI both consume command history. Other headless launch
     // modes skip it.
@@ -2882,39 +2895,75 @@ fn read_sqlite_data(
         Vec::new()
     };
 
-    let server_experiments = schema::server_experiments::dsl::server_experiments
-        .load_iter::<model::ServerExperiment, DefaultLoadingMode>(conn)?
-        .filter_map(|server_experiment| server_experiment.ok())
-        .filter_map(|server_experiment| {
-            ServerExperiment::from_string(server_experiment.experiment).ok()
-        })
-        .collect();
+    let (
+        server_experiments,
+        time_of_next_force_object_refresh,
+        ai_queries,
+        nld_prompts,
+        codebase_indices,
+        workspace_language_servers,
+        multi_agent_conversations,
+        conversation_summary_backfills,
+        project_rules,
+        mcp_server_installations,
+        mcp_servers_to_restore,
+    ) = if data_scope.cloud_and_ai_data() {
+        let server_experiments = schema::server_experiments::dsl::server_experiments
+            .load_iter::<model::ServerExperiment, DefaultLoadingMode>(conn)?
+            .filter_map(|server_experiment| server_experiment.ok())
+            .filter_map(|server_experiment| {
+                ServerExperiment::from_string(server_experiment.experiment).ok()
+            })
+            .collect();
 
-    let time_of_next_force_object_refresh = read_time_of_next_force_object_refresh(conn)?;
+        let time_of_next_force_object_refresh = read_time_of_next_force_object_refresh(conn)?;
 
-    // Seed up-arrow prompt history and (optionally) NLD prompt-history matching from a single
-    // SQLite read, deriving both from the same in-memory query vector instead of reading twice.
-    // TODO: Once up-arrow prompt history supports pagination, drop the 100-row up-arrow cap and
-    // serve both up-arrow and NLD matching from one consolidated query list.
-    let recent_ai_queries = read_recent_ai_queries(conn)?;
-    let nld_prompts = if FeatureFlag::NldPromptHistoryMatch.is_enabled() {
-        process_ai_queries_for_nld_history_match(&recent_ai_queries)
+        let recent_ai_queries = read_recent_ai_queries(conn)?;
+        let nld_prompts = if FeatureFlag::NldPromptHistoryMatch.is_enabled() {
+            process_ai_queries_for_nld_history_match(&recent_ai_queries)
+        } else {
+            Vec::new()
+        };
+        let ai_queries = process_ai_queries_for_uparrow_prompt(recent_ai_queries);
+
+        let codebase_indices = get_all_codebase_index_metadata(conn)?;
+        let workspace_language_servers = get_all_workspace_language_servers_by_workspace(conn)?;
+        let (multi_agent_conversations, conversation_summary_backfills) =
+            read_agent_conversation_metadata(conn)?;
+        let project_rules = get_all_project_rules(conn)?;
+        let mcp_server_installations = get_all_mcp_server_installations(conn)?;
+        let mcp_servers_to_restore = get_mcp_servers_to_restore(conn)?;
+
+        (
+            server_experiments,
+            time_of_next_force_object_refresh,
+            ai_queries,
+            nld_prompts,
+            codebase_indices,
+            workspace_language_servers,
+            multi_agent_conversations,
+            conversation_summary_backfills,
+            project_rules,
+            mcp_server_installations,
+            mcp_servers_to_restore,
+        )
     } else {
-        Vec::new()
+        (
+            Default::default(),
+            None,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
     };
-    let ai_queries = process_ai_queries_for_uparrow_prompt(recent_ai_queries);
-
-    let codebase_indices = get_all_codebase_index_metadata(conn)?;
-    let workspace_language_servers = get_all_workspace_language_servers_by_workspace(conn)?;
-    // Load conversation metadata only; task payloads are hydrated lazily
-    // per-conversation via `read_agent_conversation_by_id`.
-    let (multi_agent_conversations, conversation_summary_backfills) =
-        read_agent_conversation_metadata(conn)?;
     let projects = get_all_projects(conn)?;
-    let project_rules = get_all_project_rules(conn)?;
     let ignored_suggestions = get_all_ignored_suggestions(conn)?;
-    let mcp_server_installations = get_all_mcp_server_installations(conn)?;
-    let mcp_servers_to_restore = get_mcp_servers_to_restore(conn)?;
 
     Ok(PersistedData {
         app_state,
