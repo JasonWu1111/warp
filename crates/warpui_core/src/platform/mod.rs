@@ -489,6 +489,14 @@ pub trait Window: 'static + WindowContext + std::any::Any {
         false
     }
     fn webview_load_url(&self, _webview_id: u64, _url: &str) {}
+    fn webview_load_html(
+        &self,
+        _webview_id: u64,
+        _html: &str,
+        _base_url: &str,
+        _allowed_root_path: &str,
+    ) {
+    }
     fn webview_go_back(&self, _webview_id: u64) {}
     fn webview_go_forward(&self, _webview_id: u64) {}
     fn webview_reload(&self, _webview_id: u64) {}
@@ -497,6 +505,7 @@ pub trait Window: 'static + WindowContext + std::any::Any {
         WebViewState::default()
     }
     fn set_webview_state_changed_callback(&self, _callback: Box<dyn Fn()>) {}
+    fn set_webview_link_clicked_callback(&self, _callback: Box<dyn Fn(u64, String)>) {}
 
     fn as_ctx(&self) -> &dyn WindowContext;
     fn callbacks(&self) -> &WindowCallbacks;

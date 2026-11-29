@@ -5,9 +5,11 @@
 #import <string.h>
 
 void warp_webview_did_update(WarpHostView *hostView);
+void warp_webview_did_click_link(WarpHostView *hostView, uint64_t webviewId, const char *urlUtf8);
 void warp_webview_log(const char *messageUtf8);
 
 static void *kWarpWebViewKVOContext = &kWarpWebViewKVOContext;
+static NSString *const kWarpLocalScheme = @"warpx-local";
 
 static void warp_log_webview(NSString *message) {
     if (message.UTF8String) {
@@ -23,7 +25,44 @@ static BOOL warp_is_external_app_url(NSURL *url) {
     return ![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"] &&
            ![scheme isEqualToString:@"about"] && ![scheme isEqualToString:@"blob"] &&
            ![scheme isEqualToString:@"data"] && ![scheme isEqualToString:@"javascript"] &&
-           ![scheme isEqualToString:@"file"];
+           ![scheme isEqualToString:@"file"] && ![scheme isEqualToString:kWarpLocalScheme];
+}
+
+static BOOL warp_is_inline_media_path(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    return [ext isEqualToString:@"gif"] || [ext isEqualToString:@"png"] ||
+           [ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"] ||
+           [ext isEqualToString:@"webp"] || [ext isEqualToString:@"svg"] ||
+           [ext isEqualToString:@"avif"] || [ext isEqualToString:@"bmp"] ||
+           [ext isEqualToString:@"ico"] || [ext isEqualToString:@"mp4"] ||
+           [ext isEqualToString:@"webm"] || [ext isEqualToString:@"mov"];
+}
+
+static NSString *warp_mime_type_for_path(NSString *path) {
+    NSString *ext = path.pathExtension.lowercaseString;
+    if ([ext isEqualToString:@"gif"]) return @"image/gif";
+    if ([ext isEqualToString:@"png"]) return @"image/png";
+    if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) return @"image/jpeg";
+    if ([ext isEqualToString:@"webp"]) return @"image/webp";
+    if ([ext isEqualToString:@"svg"]) return @"image/svg+xml";
+    if ([ext isEqualToString:@"ico"]) return @"image/x-icon";
+    if ([ext isEqualToString:@"avif"]) return @"image/avif";
+    if ([ext isEqualToString:@"bmp"]) return @"image/bmp";
+    if ([ext isEqualToString:@"mp4"]) return @"video/mp4";
+    if ([ext isEqualToString:@"webm"]) return @"video/webm";
+    if ([ext isEqualToString:@"mov"]) return @"video/quicktime";
+    if ([ext isEqualToString:@"css"]) return @"text/css; charset=utf-8";
+    if ([ext isEqualToString:@"js"] || [ext isEqualToString:@"mjs"]) {
+        return @"application/javascript; charset=utf-8";
+    }
+    if ([ext isEqualToString:@"html"] || [ext isEqualToString:@"htm"]) {
+        return @"text/html; charset=utf-8";
+    }
+    if ([ext isEqualToString:@"json"]) return @"application/json; charset=utf-8";
+    if ([ext isEqualToString:@"txt"] || [ext isEqualToString:@"md"]) {
+        return @"text/plain; charset=utf-8";
+    }
+    return @"application/octet-stream";
 }
 
 static BOOL warp_is_http_url(NSURL *url) {
@@ -62,6 +101,11 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
 
 @class WarpEmbeddedWebViewItem;
 
+@interface WarpLocalSchemeHandler : NSObject <WKURLSchemeHandler>
+@property(nonatomic, assign) WarpEmbeddedWebViewItem *owner;
+- (instancetype)initWithOwner:(WarpEmbeddedWebViewItem *)owner;
+@end
+
 @interface WarpWebViewPopup : NSObject <WKNavigationDelegate, WKUIDelegate, NSWindowDelegate>
 @property(nonatomic, assign) WarpEmbeddedWebViewItem *owner;
 @property(nonatomic, retain) NSWindow *window;
@@ -75,12 +119,88 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
 
 @interface WarpEmbeddedWebViewItem : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic, assign) WarpHostView *hostView;
+@property(nonatomic, assign) uint64_t webviewId;
 @property(nonatomic, retain) WKWebView *webView;
 @property(nonatomic, retain) NSMutableArray<WarpWebViewPopup *> *popups;
+@property(nonatomic, retain) WarpLocalSchemeHandler *localSchemeHandler;
+@property(nonatomic, copy) NSString *allowedRootPath;
+@property(nonatomic, copy) NSString *htmlDocumentBasePath;
 @property(nonatomic, assign) BOOL observing;
-- (instancetype)initWithHostView:(WarpHostView *)hostView;
+- (instancetype)initWithHostView:(WarpHostView *)hostView webviewId:(uint64_t)webviewId;
 - (void)removePopup:(WarpWebViewPopup *)popup;
 - (void)teardown;
+@end
+
+@implementation WarpLocalSchemeHandler
+
+- (instancetype)initWithOwner:(WarpEmbeddedWebViewItem *)owner {
+    self = [super init];
+    if (self) {
+        _owner = owner;
+    }
+    return self;
+}
+
+- (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+    (void)webView;
+    NSURL *url = urlSchemeTask.request.URL;
+    NSString *rawPath = url.path;
+    NSString *allowedRoot = self.owner.allowedRootPath;
+
+    NSData *fileData = nil;
+    NSString *mimeType = @"application/octet-stream";
+
+    if (rawPath.length > 0 && allowedRoot.length > 0) {
+        NSString *resolvedRoot =
+            [[allowedRoot stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *resolvedPath =
+            [[rawPath stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *rootPrefix = [resolvedRoot isEqualToString:@"/"]
+                                   ? @"/"
+                                   : [resolvedRoot stringByAppendingString:@"/"];
+        BOOL allowed =
+            [resolvedPath isEqualToString:resolvedRoot] || [resolvedPath hasPrefix:rootPrefix];
+        if (allowed) {
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isDir] &&
+                !isDir) {
+                fileData = [NSData dataWithContentsOfFile:resolvedPath];
+                mimeType = warp_mime_type_for_path(resolvedPath);
+            }
+        }
+    }
+
+    if (fileData) {
+        NSDictionary<NSString *, NSString *> *headers = @{
+            @"Content-Type" : mimeType,
+            @"Content-Length" : [NSString stringWithFormat:@"%lu", (unsigned long)fileData.length],
+            @"Cache-Control" : @"no-cache",
+            @"Access-Control-Allow-Origin" : @"*",
+        };
+        NSHTTPURLResponse *response = [[[NSHTTPURLResponse alloc] initWithURL:url
+                                                                   statusCode:200
+                                                                  HTTPVersion:@"HTTP/1.1"
+                                                                 headerFields:headers] autorelease];
+        [urlSchemeTask didReceiveResponse:response];
+        [urlSchemeTask didReceiveData:fileData];
+        [urlSchemeTask didFinish];
+    } else {
+        NSHTTPURLResponse *response = [[[NSHTTPURLResponse alloc]
+             initWithURL:url
+              statusCode:404
+             HTTPVersion:@"HTTP/1.1"
+            headerFields:@{@"Content-Type" : @"text/plain"}] autorelease];
+        [urlSchemeTask didReceiveResponse:response];
+        [urlSchemeTask didReceiveData:[NSData data]];
+        [urlSchemeTask didFinish];
+    }
+}
+
+- (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
+    (void)webView;
+    (void)urlSchemeTask;
+}
+
 @end
 
 @implementation WarpWebViewPopup
@@ -226,15 +346,18 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
 
 @implementation WarpEmbeddedWebViewItem
 
-- (instancetype)initWithHostView:(WarpHostView *)hostView {
+- (instancetype)initWithHostView:(WarpHostView *)hostView webviewId:(uint64_t)webviewId {
     self = [super init];
     if (self) {
         _hostView = hostView;
+        _webviewId = webviewId;
         _popups = [[NSMutableArray alloc] init];
+        _localSchemeHandler = [[WarpLocalSchemeHandler alloc] initWithOwner:self];
         WKWebViewConfiguration *config = [[WKWebViewConfiguration alloc] init];
         config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
         config.applicationNameForUserAgent = @"Version/17.0 Safari/605.1.15";
         config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+        [config setURLSchemeHandler:_localSchemeHandler forURLScheme:kWarpLocalScheme];
 
         WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
         [config release];
@@ -300,11 +423,18 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         [self.webView removeFromSuperview];
         self.webView = nil;
     }
+    self.localSchemeHandler.owner = nil;
+    self.localSchemeHandler = nil;
+    self.allowedRootPath = nil;
+    self.htmlDocumentBasePath = nil;
     self.hostView = nil;
 }
 
 - (void)dealloc {
     [self teardown];
+    [_localSchemeHandler release];
+    [_allowedRootPath release];
+    [_htmlDocumentBasePath release];
     [_popups release];
     [_webView release];
     [super dealloc];
@@ -343,6 +473,32 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
+    if (url && self.htmlDocumentBasePath.length > 0 &&
+        navigationAction.navigationType == WKNavigationTypeLinkActivated) {
+        NSString *scheme = url.scheme.lowercaseString;
+        if ([scheme isEqualToString:kWarpLocalScheme]) {
+            BOOL isSameDocAnchor =
+                [url.path isEqualToString:self.htmlDocumentBasePath] && url.fragment.length > 0;
+            if (isSameDocAnchor || warp_is_inline_media_path(url.path)) {
+                decisionHandler(WKNavigationActionPolicyAllow);
+                return;
+            }
+            if (self.hostView && url.absoluteString.UTF8String) {
+                warp_webview_did_click_link(self.hostView, self.webviewId,
+                                            url.absoluteString.UTF8String);
+            }
+            decisionHandler(WKNavigationActionPolicyCancel);
+            return;
+        }
+        if (warp_is_http_url(url)) {
+            if (self.hostView && url.absoluteString.UTF8String) {
+                warp_webview_did_click_link(self.hostView, self.webviewId,
+                                            url.absoluteString.UTF8String);
+            }
+            decisionHandler(WKNavigationActionPolicyCancel);
+            return;
+        }
+    }
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
@@ -356,6 +512,14 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         return nil;
     }
     NSString *scheme = url.scheme.lowercaseString;
+    if (url && self.htmlDocumentBasePath.length > 0 &&
+        ([scheme isEqualToString:kWarpLocalScheme] || warp_is_http_url(url))) {
+        if (self.hostView && url.absoluteString.UTF8String) {
+            warp_webview_did_click_link(self.hostView, self.webviewId,
+                                        url.absoluteString.UTF8String);
+        }
+        return nil;
+    }
     BOOL needsPopup =
         (url == nil || url.absoluteString.length == 0 || [scheme isEqualToString:@"about"] ||
          windowFeatures.width != nil || windowFeatures.height != nil);
@@ -435,7 +599,8 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
     NSNumber *key = @(webviewId);
     WarpEmbeddedWebViewItem *item = self.items[key];
     if (!item && self.hostView) {
-        item = [[[WarpEmbeddedWebViewItem alloc] initWithHostView:self.hostView] autorelease];
+        item = [[[WarpEmbeddedWebViewItem alloc] initWithHostView:self.hostView
+                                                        webviewId:webviewId] autorelease];
         self.items[key] = item;
     }
     return item;
@@ -488,7 +653,36 @@ void warp_webview_load_url(void *hostPtr, uint64_t webviewId, const char *urlUtf
     if (!url) return;
     WarpEmbeddedWebViewItem *item = [host getOrCreateItem:webviewId];
     if (!item.webView) return;
+    item.allowedRootPath = nil;
+    item.htmlDocumentBasePath = nil;
     warp_load_url_in_webview(item.webView, url);
+}
+
+void warp_webview_load_html(void *hostPtr, uint64_t webviewId, const char *htmlUtf8,
+                            const char *baseUrlUtf8, const char *allowedRootUtf8) {
+    if (!hostPtr || !htmlUtf8) return;
+    WarpWebViewHost *host = (WarpWebViewHost *)hostPtr;
+    NSString *htmlString = [NSString stringWithUTF8String:htmlUtf8];
+    if (!htmlString) return;
+    NSURL *baseURL = nil;
+    if (baseUrlUtf8 && baseUrlUtf8[0] != '\0') {
+        NSString *baseString = [NSString stringWithUTF8String:baseUrlUtf8];
+        if (baseString) {
+            baseURL = [NSURL URLWithString:baseString];
+        }
+    }
+    NSString *allowedRoot = nil;
+    if (allowedRootUtf8 && allowedRootUtf8[0] != '\0') {
+        allowedRoot = [NSString stringWithUTF8String:allowedRootUtf8];
+    }
+    WarpEmbeddedWebViewItem *item = [host getOrCreateItem:webviewId];
+    if (!item.webView) return;
+    item.allowedRootPath = allowedRoot;
+    item.htmlDocumentBasePath =
+        (baseURL && [baseURL.scheme.lowercaseString isEqualToString:kWarpLocalScheme])
+            ? baseURL.path
+            : nil;
+    [item.webView loadHTMLString:htmlString baseURL:baseURL];
 }
 
 void warp_webview_sync_slot(void *hostPtr, uint64_t webviewId, double x, double y, double width,

@@ -15,6 +15,9 @@ void *warp_webview_host_create(WarpHostView *hostView);
 void warp_webview_host_destroy(void *hostPtr);
 void warp_webview_load_url(void *hostPtr, uint64_t webviewId,
                            const char *urlUtf8);
+void warp_webview_load_html(void *hostPtr, uint64_t webviewId,
+                            const char *htmlUtf8, const char *baseUrlUtf8,
+                            const char *allowedRootUtf8);
 void warp_webview_sync_slot(void *hostPtr, uint64_t webviewId, double x,
                             double y, double width, double height);
 void warp_webview_hide_all(void *hostPtr);

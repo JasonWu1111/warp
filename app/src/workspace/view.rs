@@ -13,6 +13,8 @@ pub(crate) mod free_ai_removal_modal;
 pub mod global_search;
 pub(crate) mod launch_modal;
 pub(crate) mod left_panel;
+#[cfg(feature = "local_fs")]
+pub(crate) mod markdown_webview;
 pub(crate) mod onboarding;
 pub(crate) mod openwarp_launch_modal;
 pub(crate) mod orchestration_launch_modal;
@@ -6889,6 +6891,9 @@ impl Workspace {
                 self.sync_right_file_drawer_flag(&pane_group, ctx);
                 ctx.notify();
             }
+            RightPanelEvent::OpenWebUrl(url) => {
+                self.open_url_in_right_drawer(url, ctx);
+            }
             RightPanelEvent::OpenFileWithTarget {
                 path,
                 target,
@@ -8963,13 +8968,26 @@ impl Workspace {
         ctx: &mut ViewContext<Self>,
     ) {
         if self.should_open_file_in_right_drawer(layout, ctx) {
+            let use_webview_preview = path.to_local_path().is_some_and(|local_path| {
+                crate::util::openable_file_type::is_markdown_file(local_path)
+                    && !crate::util::openable_file_type::is_jupyter_notebook_file(local_path)
+            }) && ctx.supports_embedded_webview(ctx.window_id());
+            let kind = if use_webview_preview {
+                DrawerFileTargetKind::MarkdownPreview {
+                    session,
+                    code_source,
+                    fragment: None,
+                }
+            } else {
+                DrawerFileTargetKind::Markdown {
+                    session,
+                    code_source,
+                }
+            };
             self.open_file_in_right_drawer(
                 DrawerFileRequest {
                     location: path,
-                    kind: DrawerFileTargetKind::Markdown {
-                        session,
-                        code_source,
-                    },
+                    kind,
                 },
                 ctx,
             );
@@ -10071,6 +10089,11 @@ impl Workspace {
             DrawerFileTargetKind::Markdown {
                 session,
                 code_source,
+            }
+            | DrawerFileTargetKind::MarkdownPreview {
+                session,
+                code_source,
+                ..
             } => {
                 let pane = FilePane::new(Some(request.location), session, code_source, ctx);
                 pane_group.update(ctx, |pg, ctx| {

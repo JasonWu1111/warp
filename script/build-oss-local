@@ -52,16 +52,26 @@ fi
 if [ "$PROFILE" = "dev" ]; then
   PROFILE_DIR="debug"
   FEATURES="gui,lite_assets"
+  APP_DISPLAY_NAME="WarpX Dev"
+  APP_BUNDLE_NAME="WarpX Dev.app"
+  APP_BUNDLE_ID="dev.warp.WarpOssDev"
+  ICON_CHANNEL="dev"
 else
   PROFILE_DIR="$PROFILE"
   FEATURES="gui,release_bundle,extern_plist,lite_assets"
+  APP_DISPLAY_NAME="WarpX"
+  APP_BUNDLE_NAME="WarpX.app"
+  APP_BUNDLE_ID=""
+  ICON_CHANNEL="oss"
 fi
 
-WARP_APP_PATH="${TARGET_DIR}/${PROFILE_DIR}/bundle/osx/WarpX.app"
-rm -rf "$WARP_APP_PATH"
+BUNDLE_OSX_DIR="${TARGET_DIR}/${PROFILE_DIR}/bundle/osx"
+SOURCE_APP_PATH="${BUNDLE_OSX_DIR}/WarpX.app"
+WARP_APP_PATH="${BUNDLE_OSX_DIR}/${APP_BUNDLE_NAME}"
+rm -rf "$SOURCE_APP_PATH" "$WARP_APP_PATH"
 
 pushd app > /dev/null
-echo "Bundling WarpX.app (profile: ${PROFILE})..."
+echo "Bundling ${APP_BUNDLE_NAME} (profile: ${PROFILE})..."
 if [ "$PROFILE" = "dev" ]; then
   cargo bundle --format osx --bin warp-oss --features "$FEATURES"
 else
@@ -69,16 +79,56 @@ else
 fi
 popd > /dev/null
 
+if [ "$SOURCE_APP_PATH" != "$WARP_APP_PATH" ]; then
+  mv "$SOURCE_APP_PATH" "$WARP_APP_PATH"
+fi
+
 "${REPO_ROOT}/script/macos/add_framework_rpath" "$WARP_APP_PATH/Contents/MacOS/warp-oss"
 
 export WARP_SCHEME_NAME="warposs"
 export WARP_PLIST_PATH="$WARP_APP_PATH/Contents/Info.plist"
 ./script/update_plist
 
+if [ "$PROFILE" = "dev" ]; then
+  plutil -replace CFBundleName -string "$APP_DISPLAY_NAME" "$WARP_PLIST_PATH"
+  plutil -replace CFBundleDisplayName -string "$APP_DISPLAY_NAME" "$WARP_PLIST_PATH"
+  plutil -replace CFBundleIdentifier -string "$APP_BUNDLE_ID" "$WARP_PLIST_PATH"
+
+  # Build a distinct .icns from the dev channel's blueprint-grid icon so Dock and Cmd+Tab
+  # clearly distinguish WarpX Dev from a running release WarpX.app.
+  DEV_ICON_DIR="${REPO_ROOT}/app/channels/dev/icon/no-padding"
+  if [ -d "$DEV_ICON_DIR" ]; then
+    python3 - "$DEV_ICON_DIR" "${WARP_APP_PATH}/Contents/Resources/AppIcon.icns" <<'PY'
+import pathlib, struct, sys
+
+icon_dir = pathlib.Path(sys.argv[1])
+out_path = pathlib.Path(sys.argv[2])
+entries = [
+    (b"icp4", "16x16.png"),
+    (b"icp5", "32x32.png"),
+    (b"icp6", "64x64.png"),
+    (b"ic07", "128x128.png"),
+    (b"ic08", "256x256.png"),
+    (b"ic09", "512x512.png"),
+]
+chunks = []
+for ostype, filename in entries:
+    data = (icon_dir / filename).read_bytes()
+    chunks.append(ostype + struct.pack(">I", 8 + len(data)) + data)
+body = b"".join(chunks)
+out_path.write_bytes(b"icns" + struct.pack(">I", 8 + len(body)) + body)
+PY
+    rm -f "${WARP_APP_PATH}/Contents/Resources/WarpX.icns"
+    plutil -replace CFBundleIconFile -string "AppIcon.icns" "$WARP_PLIST_PATH"
+  fi
+fi
+
 SKIP_SETTINGS_SCHEMA=1 NO_LICENSES=1 \
   "${REPO_ROOT}/script/prepare_bundled_resources" "$WARP_APP_PATH/Contents/Resources" "oss"
 
-"${REPO_ROOT}/script/compile_icon" "oss" "$WARP_APP_PATH"
+if [ "$PROFILE" != "dev" ]; then
+  "${REPO_ROOT}/script/compile_icon" "$ICON_CHANNEL" "$WARP_APP_PATH"
+fi
 
 echo "Ad-hoc signing ${WARP_APP_PATH}..."
 codesign --force --deep --sign - "$WARP_APP_PATH"

@@ -54,6 +54,13 @@ unsafe extern "C" {
     fn warp_webview_host_create(host_view: *const NSView) -> *mut c_void;
     fn warp_webview_host_destroy(host_ptr: *mut c_void);
     fn warp_webview_load_url(host_ptr: *mut c_void, webview_id: u64, url_utf8: *const c_char);
+    fn warp_webview_load_html(
+        host_ptr: *mut c_void,
+        webview_id: u64,
+        html_utf8: *const c_char,
+        base_url_utf8: *const c_char,
+        allowed_root_utf8: *const c_char,
+    );
     fn warp_webview_sync_slot(
         host_ptr: *mut c_void,
         webview_id: u64,
@@ -501,6 +508,7 @@ unsafe extern "C" {
 }
 
 pub type FrameCaptureCallback = Box<dyn FnOnce(platform::CapturedFrame) + Send + 'static>;
+type WebViewLinkClickedCallback = Box<dyn Fn(u64, String)>;
 
 pub struct WindowState {
     native_window: *mut NSWindow,
@@ -514,6 +522,7 @@ pub struct WindowState {
     ime_active: Cell<bool>,
     webview_host: Cell<*mut c_void>,
     webview_state_changed_callback: RefCell<Option<Box<dyn Fn()>>>,
+    webview_link_clicked_callback: RefCell<Option<WebViewLinkClickedCallback>>,
     pub(super) capture_callback: RefCell<Option<FrameCaptureCallback>>,
 }
 
@@ -658,6 +667,7 @@ impl Window {
                 ime_active: Cell::new(false),
                 webview_host: Cell::new(ptr::null_mut()),
                 webview_state_changed_callback: RefCell::new(None),
+                webview_link_clicked_callback: RefCell::new(None),
                 capture_callback: RefCell::new(None),
             });
 
@@ -1074,6 +1084,17 @@ impl platform::Window for Window {
         self.0.webview_load_url(webview_id, url);
     }
 
+    fn webview_load_html(
+        &self,
+        webview_id: u64,
+        html: &str,
+        base_url: &str,
+        allowed_root_path: &str,
+    ) {
+        self.0
+            .webview_load_html(webview_id, html, base_url, allowed_root_path);
+    }
+
     fn webview_go_back(&self, webview_id: u64) {
         self.0.webview_go_back(webview_id);
     }
@@ -1096,6 +1117,10 @@ impl platform::Window for Window {
 
     fn set_webview_state_changed_callback(&self, callback: Box<dyn Fn()>) {
         *self.0.webview_state_changed_callback.borrow_mut() = Some(callback);
+    }
+
+    fn set_webview_link_clicked_callback(&self, callback: Box<dyn Fn(u64, String)>) {
+        *self.0.webview_link_clicked_callback.borrow_mut() = Some(callback);
     }
 }
 
@@ -1288,6 +1313,35 @@ impl WindowState {
             // SAFETY: `host` and `url_cstr` are valid for the duration of the call.
             unsafe {
                 warp_webview_load_url(host, webview_id, url_cstr.as_ptr());
+            }
+        }
+    }
+
+    fn webview_load_html(
+        &self,
+        webview_id: u64,
+        html: &str,
+        base_url: &str,
+        allowed_root_path: &str,
+    ) {
+        let (Ok(html_cstr), Ok(base_cstr), Ok(root_cstr)) = (
+            CString::new(html),
+            CString::new(base_url),
+            CString::new(allowed_root_path),
+        ) else {
+            return;
+        };
+        let host = self.ensure_webview_host();
+        if !host.is_null() {
+            // SAFETY: `host` and all CStrings are valid for the duration of the call.
+            unsafe {
+                warp_webview_load_html(
+                    host,
+                    webview_id,
+                    html_cstr.as_ptr(),
+                    base_cstr.as_ptr(),
+                    root_cstr.as_ptr(),
+                );
             }
         }
     }
@@ -1607,6 +1661,25 @@ extern "C-unwind" fn warp_webview_did_update(this: &Object) {
     let window = unsafe { get_window_state(this) };
     if let Some(callback) = window.webview_state_changed_callback.borrow().as_ref() {
         callback();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C-unwind" fn warp_webview_did_click_link(
+    this: &Object,
+    webview_id: u64,
+    url_utf8: *const c_char,
+) {
+    if url_utf8.is_null() {
+        return;
+    }
+    // SAFETY: `this` is a valid `WarpHostView` and `url_utf8` is a NUL-terminated UTF-8 string.
+    let window = unsafe { get_window_state(this) };
+    let url = unsafe { CStr::from_ptr(url_utf8) }
+        .to_string_lossy()
+        .into_owned();
+    if let Some(callback) = window.webview_link_clicked_callback.borrow().as_ref() {
+        callback(webview_id, url);
     }
 }
 

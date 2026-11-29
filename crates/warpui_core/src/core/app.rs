@@ -4830,6 +4830,19 @@ impl AppContext {
         }
     }
 
+    pub fn webview_load_html(
+        &self,
+        window_id: WindowId,
+        webview_id: u64,
+        html: &str,
+        base_url: &str,
+        allowed_root_path: &str,
+    ) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_load_html(webview_id, html, base_url, allowed_root_path);
+        }
+    }
+
     pub fn webview_go_back(&self, window_id: WindowId, webview_id: u64) {
         if let Some(window) = self.windows().platform_window(window_id) {
             window.webview_go_back(webview_id);
@@ -4864,6 +4877,16 @@ impl AppContext {
     pub fn set_webview_state_changed_callback(&self, window_id: WindowId, callback: Box<dyn Fn()>) {
         if let Some(window) = self.windows().platform_window(window_id) {
             window.set_webview_state_changed_callback(callback);
+        }
+    }
+
+    pub fn set_webview_link_clicked_callback(
+        &self,
+        window_id: WindowId,
+        callback: Box<dyn Fn(u64, String)>,
+    ) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.set_webview_link_clicked_callback(callback);
         }
     }
 
