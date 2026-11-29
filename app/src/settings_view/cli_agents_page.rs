@@ -11,6 +11,7 @@ use enum_iterator::all;
 use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
 use regex::Regex;
 use settings::{Setting, ToggleableSetting};
+use warp_core::channel::ChannelState;
 use warp_core::features::FeatureFlag;
 use warp_errors::report_if_error;
 use warpui::elements::{
@@ -322,7 +323,7 @@ impl SettingsPageMeta for CLIAgentsPageView {
     }
 
     fn should_render(&self, _ctx: &AppContext) -> bool {
-        FeatureFlag::AgentMode.is_enabled()
+        FeatureFlag::AgentMode.is_enabled() || ChannelState::is_local_only()
     }
 
     fn update_filter(&mut self, query: &str, ctx: &mut ViewContext<Self>) -> MatchData {

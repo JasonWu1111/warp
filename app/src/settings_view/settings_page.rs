@@ -7,6 +7,7 @@ use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
 use pathfinder_color::ColorU;
 use pathfinder_geometry::vector::vec2f;
 use settings::Setting;
+use warp_core::channel::ChannelState;
 use warp_core::settings::SyncToCloud;
 use warp_core::ui::color::blend::Blend;
 use warp_core::ui::theme::color::internal_colors;
@@ -612,8 +613,10 @@ impl LocalOnlyIconState {
         mouse_states: &mut HashMap<String, MouseStateHandle>,
         app: &AppContext,
     ) -> Self {
-        if !*CloudPreferencesSettings::as_ref(app).settings_sync_enabled {
-            // Only show the local-only icon if settings sync is enabled.
+        if ChannelState::is_local_only()
+            || !*CloudPreferencesSettings::as_ref(app).settings_sync_enabled
+        {
+            // Only show the local-only icon if cloud settings sync is active.
             return Self::Hidden;
         }
 

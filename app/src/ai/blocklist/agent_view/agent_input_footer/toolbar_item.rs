@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use warp_core::channel::ChannelState;
 use warpui::SingletonEntity;
 
 use super::editor::AgentToolbarEditorMode;
@@ -199,6 +200,7 @@ impl AgentToolbarItemKind {
             Self::FileExplorer => {
                 cfg!(feature = "local_fs") && *CodeSettings::as_ref(app).show_project_explorer
             }
+            Self::VoiceInput => !ChannelState::is_local_only(),
             _ => true,
         }
     }

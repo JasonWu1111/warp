@@ -6,6 +6,7 @@ use markdown_parser::{FormattedText, FormattedTextFragment, FormattedTextLine};
 use regex::Regex;
 use settings::{Setting, ToggleableSetting};
 use strum::IntoEnumIterator;
+use warp_core::channel::ChannelState;
 use warp_core::features::FeatureFlag;
 use warp_errors::report_if_error;
 use warpui::elements::{
@@ -659,7 +660,7 @@ impl SettingsWidget for SSHWidget {
             },
         );
 
-        if FeatureFlag::SshRemoteServer.is_enabled() {
+        if FeatureFlag::SshRemoteServer.is_enabled() && !ChannelState::is_local_only() {
             let label_color_override = if !enable_ssh_warpification {
                 Some(appearance.theme().disabled_ui_text_color())
             } else {

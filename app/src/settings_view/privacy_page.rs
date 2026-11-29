@@ -69,6 +69,9 @@ static SAFE_MODE_DESCRIPTION: LazyLock<&'static str> = LazyLock::new(|| {
         information and prevent saving or sending this data to any \
         servers. You can customize this list via regexes."
 });
+const LOCAL_ONLY_SAFE_MODE_DESCRIPTION: &str = "When this setting is enabled, Warp will scan \
+    terminal blocks for potential sensitive information and mask it on screen. You can customize \
+    this list via regexes.";
 const USER_SECRET_REGEX_TITLE: &str = "Custom secret redaction";
 const USER_SECRET_REGEX_DESCRIPTION: &str = "Use regex to define additional secrets or data you'd like to redact. This will take effect \
     when the next command runs. You can use the inline (?i) flag as a prefix to your regex \
@@ -226,7 +229,7 @@ impl PrivacyPageView {
             widgets.push(Box::new(CrashReportsWidget::default()));
             widgets.push(Box::new(CloudConversationStorageWidget::default()));
         }
-        if ContextFlag::NetworkLogConsole.is_enabled() {
+        if ContextFlag::NetworkLogConsole.is_enabled() && !ChannelState::is_local_only() {
             widgets.push(Box::new(NetworkLogWidget::default()));
         }
         if !ChannelState::is_local_only() {
@@ -1217,7 +1220,14 @@ impl SettingsWidget for SecretRedactionWidget {
             .with_child(secret_redaction_title_row)
             .with_child(
                 ui_builder
-                    .paragraph((*SAFE_MODE_DESCRIPTION).to_owned())
+                    .paragraph(
+                        if ChannelState::is_local_only() {
+                            LOCAL_ONLY_SAFE_MODE_DESCRIPTION
+                        } else {
+                            *SAFE_MODE_DESCRIPTION
+                        }
+                        .to_owned(),
+                    )
                     .with_style(UiComponentStyles {
                         font_color: Some(description_text_color),
                         font_size: Some(FONT_SIZE + 1.), // One size up from current 12px to 13px
@@ -1967,24 +1977,25 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     context: &ContextPredicate,
     builder: fn(SettingsAction) -> T,
 ) {
-    let mut toggle_binding_pairs = vec![
-        ToggleSettingActionPair::new(
+    let mut toggle_binding_pairs = Vec::new();
+    if !ChannelState::is_local_only() {
+        toggle_binding_pairs.push(ToggleSettingActionPair::new(
             "app analytics",
             builder(SettingsAction::PrivacyPageToggle(
                 PrivacyPageAction::ToggleTelemetry,
             )),
             context,
             flags::TELEMETRY_FLAG,
-        ),
-        ToggleSettingActionPair::new(
+        ));
+        toggle_binding_pairs.push(ToggleSettingActionPair::new(
             "crash reporting",
             builder(SettingsAction::PrivacyPageToggle(
                 PrivacyPageAction::ToggleCrashReporting,
             )),
             context,
             flags::CRASH_REPORTING_FLAG,
-        ),
-    ];
+        ));
+    }
 
     toggle_binding_pairs.push(ToggleSettingActionPair::new(
         "secret redaction",

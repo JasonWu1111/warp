@@ -1,5 +1,6 @@
 //! The "Editor and Code Review" settings page, shown under the Code umbrella.
 
+use warp_core::channel::ChannelState;
 use warp_core::settings::{Setting as _, ToggleableSetting as _};
 use warp_errors::report_if_error;
 use warpui::elements::Element;
@@ -79,10 +80,13 @@ impl EditorAndCodeReviewPageView {
             widgets.push(Box::new(CodeEditorLineNumberModeWidget::default()));
         }
 
+        if !ChannelState::is_local_only() {
+            widgets.push(Box::new(AutoOpenCodeReviewPaneCodeWidget::default()));
+        }
+
         widgets.extend([
-            Box::new(AutoOpenCodeReviewPaneCodeWidget::default())
+            Box::new(CodeReviewPanelToggleWidget::default())
                 as Box<dyn SettingsWidget<View = Self>>,
-            Box::new(CodeReviewPanelToggleWidget::default()),
             Box::new(CodeReviewDiffStatsToggleWidget::default()),
             Box::new(ProjectExplorerToggleWidget::default()),
             Box::new(GlobalSearchToggleWidget::default()),
@@ -284,59 +288,60 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     context: &ContextPredicate,
     builder: fn(SettingsAction) -> T,
 ) {
-    ToggleSettingActionPair::add_toggle_setting_action_pairs_as_bindings(
-        vec![
-            ToggleSettingActionPair::new(
-                "auto open code review panel",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleAutoOpenCodeReviewPane,
-                )),
-                context,
-                flags::AUTO_OPEN_CODE_REVIEW_PANE_FLAG,
-            ),
-            ToggleSettingActionPair::new(
-                "code review button",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleCodeReviewPanel,
-                )),
-                context,
-                flags::SHOW_CODE_REVIEW_BUTTON_FLAG,
-            ),
-            ToggleSettingActionPair::new(
-                "diff stats on code review button",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleShowCodeReviewDiffStats,
-                )),
-                context,
-                flags::SHOW_CODE_REVIEW_DIFF_STATS_FLAG,
-            ),
-            ToggleSettingActionPair::new(
-                "project explorer",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleProjectExplorer,
-                )),
-                context,
-                flags::SHOW_PROJECT_EXPLORER,
-            ),
-            ToggleSettingActionPair::new(
-                "global file search",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleGlobalSearch,
-                )),
-                context,
-                flags::SHOW_GLOBAL_SEARCH,
-            ),
-            ToggleSettingActionPair::new(
-                "show hidden files in project explorer",
-                builder(SettingsAction::EditorAndCodeReview(
-                    EditorAndCodeReviewPageAction::ToggleShowHiddenFiles,
-                )),
-                context,
-                flags::SHOW_HIDDEN_FILES,
-            ),
-        ],
-        app,
-    );
+    let mut toggle_binding_pairs = Vec::new();
+    if !ChannelState::is_local_only() {
+        toggle_binding_pairs.push(ToggleSettingActionPair::new(
+            "auto open code review panel",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleAutoOpenCodeReviewPane,
+            )),
+            context,
+            flags::AUTO_OPEN_CODE_REVIEW_PANE_FLAG,
+        ));
+    }
+    toggle_binding_pairs.extend([
+        ToggleSettingActionPair::new(
+            "code review button",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleCodeReviewPanel,
+            )),
+            context,
+            flags::SHOW_CODE_REVIEW_BUTTON_FLAG,
+        ),
+        ToggleSettingActionPair::new(
+            "diff stats on code review button",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleShowCodeReviewDiffStats,
+            )),
+            context,
+            flags::SHOW_CODE_REVIEW_DIFF_STATS_FLAG,
+        ),
+        ToggleSettingActionPair::new(
+            "project explorer",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleProjectExplorer,
+            )),
+            context,
+            flags::SHOW_PROJECT_EXPLORER,
+        ),
+        ToggleSettingActionPair::new(
+            "global file search",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleGlobalSearch,
+            )),
+            context,
+            flags::SHOW_GLOBAL_SEARCH,
+        ),
+        ToggleSettingActionPair::new(
+            "show hidden files in project explorer",
+            builder(SettingsAction::EditorAndCodeReview(
+                EditorAndCodeReviewPageAction::ToggleShowHiddenFiles,
+            )),
+            context,
+            flags::SHOW_HIDDEN_FILES,
+        ),
+    ]);
+    ToggleSettingActionPair::add_toggle_setting_action_pairs_as_bindings(toggle_binding_pairs, app);
 }
 
 #[cfg(feature = "local_fs")]

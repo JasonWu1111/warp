@@ -274,14 +274,16 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
         flags::LEFT_PANEL_VISIBILITY_ACROSS_TABS_FLAG,
     ));
 
-    toggle_binding_pairs.push(ToggleSettingActionPair::new(
-        "agent font matching terminal font",
-        builder(SettingsAction::AppearancePageToggle(
-            AppearancePageAction::ToggleMatchAIToTerminalFontFamily,
-        )),
-        context,
-        flags::MATCH_AI_FONT_TO_TERMINAL_FONT_FLAG,
-    ));
+    if !ChannelState::is_local_only() {
+        toggle_binding_pairs.push(ToggleSettingActionPair::new(
+            "agent font matching terminal font",
+            builder(SettingsAction::AppearancePageToggle(
+                AppearancePageAction::ToggleMatchAIToTerminalFontFamily,
+            )),
+            context,
+            flags::MATCH_AI_FONT_TO_TERMINAL_FONT_FLAG,
+        ));
+    }
 
     toggle_binding_pairs.push(ToggleSettingActionPair::new(
         "notebook font size matching terminal font size",
@@ -1429,7 +1431,9 @@ impl AppearanceSettingsPageView {
         if cfg!(feature = "local_fs") && FeatureFlag::GlobalSearch.is_enabled() {
             tools_panel_widgets.push(Box::new(ToolsPanelGlobalSearchWidget::default()));
         }
-        tools_panel_widgets.push(Box::new(ToolsPanelWarpDriveWidget::default()));
+        if !ChannelState::is_local_only() {
+            tools_panel_widgets.push(Box::new(ToolsPanelWarpDriveWidget::default()));
+        }
         if !tools_panel_widgets.is_empty() {
             categories.push(Category::new("Tools panel", tools_panel_widgets));
         }
@@ -1463,11 +1467,12 @@ impl AppearanceSettingsPageView {
         categories.push(Category::new("Blocks", block_settings_widgets));
 
         let font_settings = FontSettings::as_ref(ctx);
-        let mut text_settings_widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
-            Box::new(TerminalFontWidget::default()),
-            Box::new(AIFontWidget::default()),
-            Box::new(NotebookFontSizeWidget::default()),
-        ];
+        let mut text_settings_widgets: Vec<Box<dyn SettingsWidget<View = Self>>> =
+            vec![Box::new(TerminalFontWidget::default())];
+        if !ChannelState::is_local_only() {
+            text_settings_widgets.push(Box::new(AIFontWidget::default()));
+        }
+        text_settings_widgets.push(Box::new(NotebookFontSizeWidget::default()));
         if font_settings
             .use_thin_strokes
             .is_supported_on_current_platform()
@@ -5118,8 +5123,12 @@ impl SettingsWidget for UseLatestUserPromptAsConversationTitleInTabNamesWidget {
                 })
                 .finish(),
             Some(
-                "Show the latest user prompt instead of the generated conversation title for Oz and third-party agent sessions in vertical tabs."
-                    .to_string(),
+                if ChannelState::is_local_only() {
+                    "Show the latest user prompt instead of the generated conversation title for third-party agent sessions in vertical tabs."
+                } else {
+                    "Show the latest user prompt instead of the generated conversation title for Oz and third-party agent sessions in vertical tabs."
+                }
+                .to_string(),
             ),
         )
     }

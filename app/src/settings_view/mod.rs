@@ -709,18 +709,20 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
     context: &ContextPredicate,
     builder: fn(SettingsAction) -> T,
 ) {
-    main_page::init_actions_from_parent_view(app, context, builder);
+    if !ChannelState::is_local_only() {
+        main_page::init_actions_from_parent_view(app, context, builder);
+        warp_agent_page::init_actions_from_parent_view(app, context, builder);
+        agent_profiles_page::init_actions_from_parent_view(app, context, builder);
+        knowledge_page::init_actions_from_parent_view(app, context, builder);
+        code_indexing_page::init_actions_from_parent_view(app, context, builder);
+        warp_drive_page::init_actions_from_parent_view(app, context, builder);
+    }
     appearance_page::init_actions_from_parent_view(app, context, builder);
     features_page::init_actions_from_parent_view(app, context, builder);
     warpify_page::init_actions_from_parent_view(app, context, builder);
     privacy_page::init_actions_from_parent_view(app, context, builder);
-    warp_agent_page::init_actions_from_parent_view(app, context, builder);
-    agent_profiles_page::init_actions_from_parent_view(app, context, builder);
-    knowledge_page::init_actions_from_parent_view(app, context, builder);
     cli_agents_page::init_actions_from_parent_view(app, context, builder);
-    code_indexing_page::init_actions_from_parent_view(app, context, builder);
     code_editor_review_page::init_actions_from_parent_view(app, context, builder);
-    warp_drive_page::init_actions_from_parent_view(app, context, builder);
 
     if ChannelState::enable_debug_features() || cfg!(windows) {
         ToggleSettingActionPair::add_toggle_setting_action_pairs_as_bindings(
@@ -1653,7 +1655,7 @@ impl SettingsView {
                             SettingsNavItem::Umbrella(umbrella) => umbrella
                                 .subpages
                                 .iter()
-                                .any(|subpage| self.section_passes_search_filter(*subpage))
+                                .any(|subpage| self.section_passes_search_filter(*subpage, ctx))
                                 .then_some(nav_index),
                             SettingsNavItem::Page(_) => None,
                         })
@@ -1683,7 +1685,7 @@ impl SettingsView {
                                 SettingsNavItem::Page(section) => vec![*section],
                                 SettingsNavItem::Umbrella(umbrella) => umbrella.subpages.clone(),
                             })
-                            .find(|section| self.section_passes_search_filter(*section))
+                            .find(|section| self.section_passes_search_filter(*section, ctx))
                     } else {
                         self.filtered_pages(ctx)
                             .next()
@@ -2103,6 +2105,9 @@ impl SettingsView {
         allow_steal_focus: bool,
         ctx: &mut ViewContext<Self>,
     ) {
+        if ChannelState::is_local_only() && !section.is_available_in_local_only() {
+            return;
+        }
         // Every nav target owns its backing page. Check it exists.
         if self.settings_page(section).is_none() {
             return;
@@ -2297,11 +2302,15 @@ impl SettingsView {
     /// under the active search filter. Mirrors the inline filtering used
     /// when rendering sidebar items so arrow-key navigation stays in sync
     /// with what the user can actually see.
-    fn section_passes_search_filter(&self, section: SettingsSection) -> bool {
+    fn section_passes_search_filter(&self, section: SettingsSection, app: &AppContext) -> bool {
         self.settings_pages
             .iter()
             .zip(self.pages_filter.iter())
-            .any(|(page, match_data)| page.section == section && match_data.is_truthy())
+            .any(|(page, match_data)| {
+                page.section == section
+                    && self.should_render_page(page, app)
+                    && match_data.is_truthy()
+            })
     }
 
     fn cycle_pages(&mut self, direction: CycleDirection, ctx: &mut ViewContext<Self>) {
@@ -2313,7 +2322,10 @@ impl SettingsView {
         // arrow-key navigation auto-expands it and selects its first visible
         // subpage instead of silently jumping over it.
         let stops = build_nav_stops(&self.nav_items, |section| {
-            !is_search_active || self.section_passes_search_filter(section)
+            let page_visible = self
+                .settings_page(section)
+                .is_some_and(|page| self.should_render_page(page, ctx));
+            page_visible && (!is_search_active || self.section_passes_search_filter(section, ctx))
         });
 
         if stops.is_empty() {
