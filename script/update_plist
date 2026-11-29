@@ -39,8 +39,14 @@ if [[ -n "$GIT_RELEASE_TAG" ]]; then
     echo "Updating plist version to $FORMATTED_VERSION"
     plutil -replace CFBundleShortVersionString -string "$FORMATTED_VERSION" "$WARP_PLIST_PATH"
     plutil -replace CFBundleVersion -string "$FORMATTED_VERSION" "$WARP_PLIST_PATH"
+  elif [[ $GIT_RELEASE_TAG =~ ^v?([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+    FORMATTED_VERSION="${BASH_REMATCH[1]}"
+
+    echo "Updating plist version to $FORMATTED_VERSION"
+    plutil -replace CFBundleShortVersionString -string "$FORMATTED_VERSION" "$WARP_PLIST_PATH"
+    plutil -replace CFBundleVersion -string "$FORMATTED_VERSION" "$WARP_PLIST_PATH"
   else
-    echo "Warning: GIT_RELEASE_TAG '$GIT_RELEASE_TAG' does not match expected format vN.YYYY.MM.DD.HH.MM.channel_NN"
+    echo "Warning: GIT_RELEASE_TAG '$GIT_RELEASE_TAG' does not match expected format vN.YYYY.MM.DD.HH.MM.channel_NN or vX.Y.Z"
   fi
 fi
 

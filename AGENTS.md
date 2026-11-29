@@ -7,10 +7,14 @@ This file provides guidance when working with code in this repository.
 - This repository (`origin`: `git@github.com:JasonWu1111/warp.git`) is a **personal customized fork** of Warp (`upstream`: `https://github.com/warpdotdev/warp.git`).
 - **`my-warp-lite`** is the default branch and the primary branch for personal customizations. Do daily development, commits, and pushes on `my-warp-lite` (or feature branches targeting `my-warp-lite` on `origin`).
 - **`master`** tracks `upstream/master` for syncing upstream updates. Keep `master` clean of personal customizations, and do not push to or open PRs against `upstream` unless explicitly requested.
+- **App Naming & Versioning Convention**:
+  - The customized personal app is named **`WarpX`** (`WarpX.app` / `WarpX.dmg`), while keeping the underlying `dev.warp.WarpOss` bundle ID, `AppId`, and `warp-oss` binary target so existing local data (`~/.warp-oss`, `~/Library/Application Support/dev.warp.WarpOss`) and upstream merges remain unaffected.
+  - Use SemVer (`major.minor.patch`) starting from **`0.1.0`**. Each subsequent release bumps the **patch** digit by default (`0.1.0` → `0.1.1` → `0.1.2`, etc.) unless a `minor` or `major` bump is explicitly requested.
+  - When cutting a release, keep `version` in `app/Cargo.toml` and `CFBundleShortVersionString` in `app/src/bin/oss.rs` in sync, and pass `GIT_RELEASE_TAG=v<major>.<minor>.<patch>` when running `./script/bundle -c oss --nouniversal --nosign` so `Info.plist` (`CFBundleShortVersionString`, `CFBundleVersion`, `WarpVersion`) and `ChannelState::app_version()` match.
 - **Local Verification & Packaging Preference**:
-  - For day-to-day feature development and verification, prefer the `dev` profile via `./script/build-oss-local` (or `WARP_SKIP_COMMON_SKILLS_INSTALL=1 ./script/run`) rather than full `release-lto` DMG bundling.
+  - For day-to-day feature development and verification, prefer the `dev` profile via `./script/build-oss-local` (or `WARP_SKIP_COMMON_SKILLS_INSTALL=1 ./script/run`) rather than full `release-oss` DMG bundling.
   - When a fast optimized local `.app` is needed without DMG overhead, use `./script/build-oss-local --release-fast` (backed by `[profile.release-fast]` in `Cargo.toml`).
-  - Only run full `./script/bundle -c oss --nouniversal --nosign` (`release-lto` + `.dmg`) when explicitly preparing a final release/installable DMG.
+  - Only run full `GIT_RELEASE_TAG=v<major>.<minor>.<patch> ./script/bundle -c oss --nouniversal --nosign` (`release-oss` + `.dmg`) when explicitly preparing a final release/installable DMG.
 
 ## Development Commands
 
