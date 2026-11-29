@@ -5,7 +5,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use warp_core::features::FeatureFlag;
 pub use warp_util::file_type::{
-    is_binary_file, is_file_content_binary, is_jupyter_notebook_file, is_markdown_file,
+    is_binary_file, is_file_content_binary, is_html_file, is_jupyter_notebook_file,
+    is_markdown_file,
 };
 
 #[cfg(feature = "local_fs")]
@@ -48,6 +49,8 @@ pub enum OpenableFileType {
 pub enum FileTarget {
     /// Open in Warp's Markdown viewer.
     MarkdownViewer(EditorLayout),
+    /// Open in Warp's embedded HTML WebView drawer (falling back to CodeEditor when unavailable).
+    HtmlViewer(EditorLayout),
     /// Open in Warp's Code Editor.
     CodeEditor(EditorLayout),
     /// Open in an external editor (e.g. VS Code, Emacs).
@@ -193,6 +196,9 @@ pub fn resolve_file_target_to_open_in_warp(
     if is_markdown && *settings.prefer_markdown_viewer {
         return FileTarget::MarkdownViewer(layout);
     }
+    if openable_file_type.is_some() && is_html_file(path) {
+        return FileTarget::HtmlViewer(layout);
+    }
     FileTarget::CodeEditor(layout)
 }
 
@@ -238,6 +244,11 @@ pub fn resolve_file_target_with_editor_choice(
     // 1. Markdown Viewer (only if user preference specified)
     if is_markdown && prefer_markdown_viewer {
         return FileTarget::MarkdownViewer(layout);
+    }
+
+    // 1b. Local HTML files open in the embedded WebView drawer by default.
+    if is_openable_in_warp && is_html_file(path) {
+        return FileTarget::HtmlViewer(layout);
     }
 
     // 2. Warp Code Editor (Explicit user preference)

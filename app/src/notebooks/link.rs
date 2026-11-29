@@ -380,6 +380,7 @@ fn open_file(
         match target {
             // Safe targets: open in a viewer/editor that won't execute the file.
             FileTarget::MarkdownViewer(_)
+            | FileTarget::HtmlViewer(_)
             | FileTarget::CodeEditor(_)
             | FileTarget::ExternalEditor(_)
             | FileTarget::EnvEditor => {

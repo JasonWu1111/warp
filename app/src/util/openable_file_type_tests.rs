@@ -41,6 +41,36 @@ fn test_resolve_file_target_markdown_viewer_precedence() {
 
 #[test]
 #[cfg(feature = "local_fs")]
+fn test_resolve_file_target_html_viewer_precedence() {
+    for path in ["report.html", "index.htm", "PREVIEW.HTML"] {
+        for choice in [
+            EditorChoice::SystemDefault,
+            EditorChoice::Warp,
+            EditorChoice::ExternalEditor(Editor::VSCode),
+        ] {
+            let target = resolve_file_target_with_editor_choice(
+                Path::new(path),
+                choice,
+                false, /* prefer_markdown_viewer */
+                EditorLayout::SplitPane,
+                None,
+            );
+            assert_eq!(target, FileTarget::HtmlViewer(EditorLayout::SplitPane));
+        }
+    }
+
+    let new_tab = resolve_file_target_with_editor_choice(
+        Path::new("index.html"),
+        EditorChoice::Warp,
+        true,
+        EditorLayout::SplitPane,
+        Some(EditorLayout::NewTab),
+    );
+    assert_eq!(new_tab, FileTarget::HtmlViewer(EditorLayout::NewTab));
+}
+
+#[test]
+#[cfg(feature = "local_fs")]
 fn test_resolve_file_target_warp_uses_default_layout() {
     let target = resolve_file_target_with_editor_choice(
         Path::new("data.txt"),
@@ -73,12 +103,21 @@ fn test_resolve_file_target_to_open_in_warp_never_leaves_warp() {
         prefer_tabbed_editor_view: PreferTabbedEditorView::new(None),
         open_conversation_layout_preference: OpenConversationLayoutPreference::new(None),
     };
-    for path in ["README.md", "data.txt", "main.rs", "image.png", "script.sh"] {
+    for path in [
+        "README.md",
+        "index.html",
+        "data.txt",
+        "main.rs",
+        "image.png",
+        "script.sh",
+    ] {
         let target = resolve_file_target_to_open_in_warp(Path::new(path), &settings, None);
         assert!(
             matches!(
                 target,
-                FileTarget::CodeEditor(_) | FileTarget::MarkdownViewer(_)
+                FileTarget::CodeEditor(_)
+                    | FileTarget::MarkdownViewer(_)
+                    | FileTarget::HtmlViewer(_)
             ),
             "{path} must resolve to an in-Warp surface, got {target:?}"
         );

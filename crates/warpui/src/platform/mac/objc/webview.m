@@ -31,6 +31,23 @@ static BOOL warp_is_http_url(NSURL *url) {
     return [scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"];
 }
 
+static void warp_load_url_in_webview(WKWebView *webView, NSURL *url) {
+    if (!webView || !url) {
+        return;
+    }
+    if (url.isFileURL) {
+        // Grant WebKit sandbox read access to the file's directory so relative CSS/JS/images load.
+        NSString *parentPath = [url.path stringByDeletingLastPathComponent];
+        NSURL *readAccessURL = parentPath.length > 0
+                                   ? [NSURL fileURLWithPath:parentPath isDirectory:YES]
+                                   : [url URLByDeletingLastPathComponent];
+        [webView loadFileURL:url allowingReadAccessToURL:readAccessURL];
+        return;
+    }
+    NSURLRequest *request = [NSURLRequest requestWithURL:url];
+    [webView loadRequest:request];
+}
+
 static void warp_open_external_app_url_if_supported(NSURL *url) {
     BOOL hasHandler = YES;
     if (@available(macOS 10.15, *)) {
@@ -358,7 +375,11 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
     // Load regular target="_blank" links inline inside the drawer instead of silently dropping
     // them.
     if (!navigationAction.targetFrame.isMainFrame && url) {
-        [webView loadRequest:navigationAction.request];
+        if (url.isFileURL) {
+            warp_load_url_in_webview(webView, url);
+        } else {
+            [webView loadRequest:navigationAction.request];
+        }
     }
     return nil;
 }
@@ -467,8 +488,7 @@ void warp_webview_load_url(void *hostPtr, uint64_t webviewId, const char *urlUtf
     if (!url) return;
     WarpEmbeddedWebViewItem *item = [host getOrCreateItem:webviewId];
     if (!item.webView) return;
-    NSURLRequest *request = [NSURLRequest requestWithURL:url];
-    [item.webView loadRequest:request];
+    warp_load_url_in_webview(item.webView, url);
 }
 
 void warp_webview_sync_slot(void *hostPtr, uint64_t webviewId, double x, double y, double width,
@@ -548,7 +568,11 @@ void warp_webview_reload(void *hostPtr, uint64_t webviewId) {
     WarpWebViewHost *host = (WarpWebViewHost *)hostPtr;
     WarpEmbeddedWebViewItem *item = host.items[@(webviewId)];
     if (item.webView) {
-        [item.webView reload];
+        if (item.webView.URL.isFileURL) {
+            [item.webView reloadFromOrigin];
+        } else {
+            [item.webView reload];
+        }
     }
 }
 

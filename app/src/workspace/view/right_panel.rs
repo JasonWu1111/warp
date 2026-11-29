@@ -49,7 +49,7 @@ use crate::code_review::telemetry_event::CodeReviewContextDestination;
 use crate::context_chips::display_chip::GitLineChanges;
 use crate::drive::panel::{MAX_SIDEBAR_WIDTH_RATIO, MIN_SIDEBAR_WIDTH};
 #[cfg(feature = "local_fs")]
-use crate::notebooks::file::{FileNotebookEvent, FileNotebookView};
+use crate::notebooks::file::{FileNotebookEvent, FileNotebookView, MarkdownDisplayMode};
 #[cfg(feature = "local_fs")]
 use crate::pane_group::PaneEvent;
 use crate::pane_group::pane::view::header::PANE_HEADER_HEIGHT;
@@ -74,7 +74,7 @@ use crate::ui_components::buttons::icon_button_with_color;
 use crate::ui_components::icons;
 use crate::util::bindings::{CustomAction, keybinding_name_to_display_string};
 #[cfg(feature = "local_fs")]
-use crate::util::openable_file_type::FileTarget;
+use crate::util::openable_file_type::{FileTarget, is_html_file};
 use crate::util::path::{display_name_with_host, display_path_with_host};
 use crate::view_components::action_button::{ActionButton, PaneHeaderTheme};
 #[cfg(feature = "local_fs")]
@@ -82,6 +82,8 @@ use crate::view_components::action_button::{
     ButtonSize, NakedTheme, PrimaryTheme, SecondaryTheme, TooltipAlignment,
 };
 use crate::view_components::{Dropdown, DropdownItem};
+#[cfg(feature = "local_fs")]
+use crate::view_components::{MarkdownToggleEvent, MarkdownToggleView};
 #[cfg(feature = "local_fs")]
 use crate::workspace::ActiveSession;
 use crate::workspace::view::TOGGLE_RIGHT_PANEL_BINDING_NAME;
@@ -646,6 +648,32 @@ pub fn is_http_or_https_url(url: &str) -> bool {
         .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
 }
 
+/// Returns the local file path if `url` is a `file://` URL pointing to an HTML file.
+#[cfg(feature = "local_fs")]
+pub fn local_html_file_path_from_url(url: &str) -> Option<PathBuf> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    is_html_file(&path).then_some(path)
+}
+
+/// Converts a local filesystem path into a percent-encoded `file://` URL string.
+#[cfg(feature = "local_fs")]
+pub fn file_url_for_local_path(path: &Path) -> Option<String> {
+    let abs_path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonicalize(path)
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(path)))
+            .ok()?
+    };
+    url::Url::from_file_path(abs_path)
+        .ok()
+        .map(|u| u.to_string())
+}
+
 struct DrawerWebState {
     webview_id: u64,
     initial_url: String,
@@ -680,6 +708,10 @@ pub enum DrawerFileTargetKind {
         session: Option<Arc<Session>>,
         code_source: Option<CodeSource>,
     },
+    HtmlPreview {
+        code_source: CodeSource,
+        initial_url: Option<String>,
+    },
 }
 
 #[cfg(feature = "local_fs")]
@@ -695,11 +727,18 @@ enum DrawerFileContent {
         code_view: ViewHandle<CodeView>,
         source: CodeSource,
         line_col: Option<LineAndColumnArg>,
+        html_mode_toggle: Option<ViewHandle<MarkdownToggleView>>,
     },
     Markdown {
         notebook_view: ViewHandle<FileNotebookView>,
         session: Option<Arc<Session>>,
         code_source: Option<CodeSource>,
+    },
+    HtmlPreview {
+        webview_id: u64,
+        file_url: String,
+        code_source: CodeSource,
+        mode_toggle: ViewHandle<MarkdownToggleView>,
     },
 }
 
@@ -729,7 +768,7 @@ impl DrawerFileState {
             DrawerFileContent::Code { code_view, .. } => {
                 code_view.as_ref(app).contains_unsaved_changes(app)
             }
-            DrawerFileContent::Markdown { .. } => false,
+            DrawerFileContent::Markdown { .. } | DrawerFileContent::HtmlPreview { .. } => false,
         }
     }
 
@@ -738,7 +777,7 @@ impl DrawerFileState {
             DrawerFileContent::Code { code_view, .. } => code_view
                 .as_ref(app)
                 .active_tab_shows_unsaved_indicator(app),
-            DrawerFileContent::Markdown { .. } => false,
+            DrawerFileContent::Markdown { .. } | DrawerFileContent::HtmlPreview { .. } => false,
         }
     }
 
@@ -757,6 +796,14 @@ impl DrawerFileState {
             } => DrawerFileTargetKind::Markdown {
                 session: session.clone(),
                 code_source: code_source.clone(),
+            },
+            DrawerFileContent::HtmlPreview {
+                file_url,
+                code_source,
+                ..
+            } => DrawerFileTargetKind::HtmlPreview {
+                code_source: code_source.clone(),
+                initial_url: Some(file_url.clone()),
             },
         };
         DrawerFileRequest {
@@ -1092,11 +1139,44 @@ impl RightPanelView {
         }
     }
 
+    fn active_webview_id(&self, app: &AppContext) -> Option<u64> {
+        match self.active_panel_mode(app) {
+            RightPanelMode::WebBrowser => self.active_drawer_web().map(|web| web.webview_id),
+            #[cfg(feature = "local_fs")]
+            RightPanelMode::FileViewer => match &self.active_drawer_file()?.content {
+                DrawerFileContent::HtmlPreview { webview_id, .. } => Some(*webview_id),
+                DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => None,
+            },
+            #[cfg(not(feature = "local_fs"))]
+            RightPanelMode::FileViewer => None,
+            RightPanelMode::CodeReview => None,
+        }
+    }
+
     fn active_web_url(&self, app: &AppContext) -> Option<String> {
-        let web = self.active_drawer_web()?;
-        let live_url = app.webview_state(self.window_id, web.webview_id).url;
+        let (webview_id, fallback_url) = match self.active_panel_mode(app) {
+            RightPanelMode::WebBrowser => {
+                let web = self.active_drawer_web()?;
+                (web.webview_id, &web.initial_url)
+            }
+            #[cfg(feature = "local_fs")]
+            RightPanelMode::FileViewer => match &self.active_drawer_file()?.content {
+                DrawerFileContent::HtmlPreview {
+                    webview_id,
+                    file_url,
+                    ..
+                } => (*webview_id, file_url),
+                DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => {
+                    return None;
+                }
+            },
+            #[cfg(not(feature = "local_fs"))]
+            RightPanelMode::FileViewer => return None,
+            RightPanelMode::CodeReview => return None,
+        };
+        let live_url = app.webview_state(self.window_id, webview_id).url;
         if live_url.is_empty() {
-            Some(web.initial_url.clone())
+            Some(fallback_url.clone())
         } else {
             Some(live_url)
         }
@@ -1119,13 +1199,24 @@ impl RightPanelView {
     }
 
     #[cfg(feature = "local_fs")]
-    pub fn clear_drawer_file(&mut self, pane_group_id: EntityId, ctx: &mut ViewContext<Self>) {
-        if let Some(removed) = self.drawer_files.remove(&pane_group_id) {
-            if let DrawerFileContent::Code { code_view, .. } = removed.content {
+    fn cleanup_drawer_file_content(&self, content: DrawerFileContent, ctx: &mut ViewContext<Self>) {
+        match content {
+            DrawerFileContent::Code { code_view, .. } => {
                 code_view.update(ctx, |view, ctx| {
                     view.cleanup_all_tabs(ctx);
                 });
             }
+            DrawerFileContent::HtmlPreview { webview_id, .. } => {
+                ctx.webview_destroy(self.window_id, webview_id);
+            }
+            DrawerFileContent::Markdown { .. } => {}
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub fn clear_drawer_file(&mut self, pane_group_id: EntityId, ctx: &mut ViewContext<Self>) {
+        if let Some(removed) = self.drawer_files.remove(&pane_group_id) {
+            self.cleanup_drawer_file_content(removed.content, ctx);
             ctx.notify();
         }
     }
@@ -1139,7 +1230,7 @@ impl RightPanelView {
 
     #[cfg(feature = "local_fs")]
     fn build_drawer_file_state(
-        &self,
+        &mut self,
         pane_group_id: EntityId,
         request: DrawerFileRequest,
         ctx: &mut ViewContext<Self>,
@@ -1188,10 +1279,36 @@ impl RightPanelView {
                     }
                     CodeViewEvent::Pane(_) | CodeViewEvent::RunTabConfigSkill { .. } => {}
                 });
+                let html_mode_toggle = if location.to_local_path().is_some_and(is_html_file)
+                    && ctx.supports_embedded_webview(self.window_id)
+                {
+                    let toggle = ctx.add_typed_action_view(|ctx| {
+                        MarkdownToggleView::new(MarkdownDisplayMode::Raw, ctx)
+                    });
+                    let location_for_toggle = location.clone();
+                    let source_for_toggle = source.clone();
+                    ctx.subscribe_to_view(&toggle, move |me, _, event, ctx| {
+                        let MarkdownToggleEvent::ModeSelected(mode) = event;
+                        if *mode == MarkdownDisplayMode::Rendered {
+                            let next_request = DrawerFileRequest {
+                                location: location_for_toggle.clone(),
+                                kind: DrawerFileTargetKind::HtmlPreview {
+                                    code_source: source_for_toggle.clone(),
+                                    initial_url: None,
+                                },
+                            };
+                            me.open_file_in_drawer(pane_group_id, next_request, ctx);
+                        }
+                    });
+                    Some(toggle)
+                } else {
+                    None
+                };
                 DrawerFileContent::Code {
                     code_view,
                     source,
                     line_col,
+                    html_mode_toggle,
                 }
             }
             DrawerFileTargetKind::Markdown {
@@ -1256,6 +1373,43 @@ impl RightPanelView {
                     code_source,
                 }
             }
+            DrawerFileTargetKind::HtmlPreview {
+                code_source,
+                initial_url,
+            } => {
+                let webview_id = self.next_webview_id;
+                self.next_webview_id = self.next_webview_id.saturating_add(1);
+                let file_url = initial_url
+                    .or_else(|| location.to_local_path().and_then(file_url_for_local_path))
+                    .unwrap_or_default();
+                if !file_url.is_empty() {
+                    ctx.webview_load_url(self.window_id, webview_id, &file_url);
+                }
+                let mode_toggle = ctx.add_typed_action_view(|ctx| {
+                    MarkdownToggleView::new(MarkdownDisplayMode::Rendered, ctx)
+                });
+                let location_for_toggle = location.clone();
+                let source_for_toggle = code_source.clone();
+                ctx.subscribe_to_view(&mode_toggle, move |me, _, event, ctx| {
+                    let MarkdownToggleEvent::ModeSelected(mode) = event;
+                    if *mode == MarkdownDisplayMode::Raw {
+                        let next_request = DrawerFileRequest {
+                            location: location_for_toggle.clone(),
+                            kind: DrawerFileTargetKind::Code {
+                                source: source_for_toggle.clone(),
+                                line_col: None,
+                            },
+                        };
+                        me.replace_drawer_file_now(pane_group_id, next_request, ctx);
+                    }
+                });
+                DrawerFileContent::HtmlPreview {
+                    webview_id,
+                    file_url,
+                    code_source,
+                    mode_toggle,
+                }
+            }
         };
 
         DrawerFileState {
@@ -1274,6 +1428,7 @@ impl RightPanelView {
             DrawerFileContent::Markdown { notebook_view, .. } => {
                 ctx.focus(notebook_view);
             }
+            DrawerFileContent::HtmlPreview { .. } => {}
         }
     }
 
@@ -1284,10 +1439,8 @@ impl RightPanelView {
         request: DrawerFileRequest,
         ctx: &mut ViewContext<Self>,
     ) {
-        if let Some(previous) = self.drawer_files.remove(&pane_group_id)
-            && let DrawerFileContent::Code { code_view, .. } = previous.content
-        {
-            code_view.update(ctx, |view, ctx| view.cleanup_all_tabs(ctx));
+        if let Some(previous) = self.drawer_files.remove(&pane_group_id) {
+            self.cleanup_drawer_file_content(previous.content, ctx);
         }
 
         let new_state = self.build_drawer_file_state(pane_group_id, request, ctx);
@@ -1316,23 +1469,45 @@ impl RightPanelView {
                     ) | (
                         DrawerFileContent::Markdown { .. },
                         DrawerFileTargetKind::Markdown { .. }
+                    ) | (
+                        DrawerFileContent::HtmlPreview { .. },
+                        DrawerFileTargetKind::HtmlPreview { .. }
                     )
                 );
                 if same_kind {
                     existing.pending_action = None;
-                    if let (
-                        DrawerFileContent::Code {
-                            code_view,
-                            line_col: stored_line_col,
-                            ..
-                        },
-                        DrawerFileTargetKind::Code {
-                            line_col: Some(lc), ..
-                        },
-                    ) = (&mut existing.content, &request.kind)
-                    {
-                        *stored_line_col = Some(*lc);
-                        code_view.update(ctx, |view, ctx| view.jump_to_line_col(*lc, ctx));
+                    match (&mut existing.content, &request.kind) {
+                        (
+                            DrawerFileContent::Code {
+                                code_view,
+                                line_col: stored_line_col,
+                                ..
+                            },
+                            DrawerFileTargetKind::Code {
+                                line_col: Some(lc), ..
+                            },
+                        ) => {
+                            *stored_line_col = Some(*lc);
+                            code_view.update(ctx, |view, ctx| view.jump_to_line_col(*lc, ctx));
+                        }
+                        (
+                            DrawerFileContent::HtmlPreview {
+                                webview_id,
+                                file_url,
+                                ..
+                            },
+                            DrawerFileTargetKind::HtmlPreview { initial_url, .. },
+                        ) => {
+                            if let Some(next_url) = initial_url
+                                && next_url != file_url
+                            {
+                                *file_url = next_url.clone();
+                                ctx.webview_load_url(self.window_id, *webview_id, file_url);
+                            } else {
+                                ctx.webview_reload(self.window_id, *webview_id);
+                            }
+                        }
+                        _ => {}
                     }
                     let content_ref = &self.drawer_files[&pane_group_id].content;
                     Self::focus_drawer_content(content_ref, ctx);
@@ -1898,188 +2073,16 @@ impl RightPanelView {
         )
     }
 
-    #[cfg(feature = "local_fs")]
-    fn render_file_viewer_header(
+    fn render_webview_nav_buttons(
         &self,
-        state: &DrawerFileState,
+        web_state: &warpui::platform::WebViewState,
         appearance: &Appearance,
-        app: &AppContext,
-    ) -> Box<dyn Element> {
+    ) -> [Box<dyn Element>; 3] {
         let theme = appearance.theme();
-        let bg = theme.background();
-        let text_color = theme.foreground();
-        let sub_text_color = theme.sub_text_color(bg);
-        let accent_color = theme.accent().into_solid();
-
-        let file_name = display_name_with_host(&state.location, app);
-        let full_path = display_path_with_host(&state.location, true, app);
-        let file_icon = icon_from_file_path(&file_name, appearance, ItemHighlightState::Default);
-
-        let mut left_section = Flex::row()
-            .with_cross_axis_alignment(CrossAxisAlignment::Center)
-            .with_main_axis_size(MainAxisSize::Max);
-
-        left_section.add_child(
-            Container::new(
-                ConstrainedBox::new(file_icon)
-                    .with_width(16.)
-                    .with_height(16.)
-                    .finish(),
-            )
-            .with_margin_right(6.)
-            .finish(),
-        );
-
-        left_section.add_child(
-            Container::new(
-                Text::new_inline(
-                    file_name.clone(),
-                    appearance.ui_font_family(),
-                    appearance.ui_font_size(),
-                )
-                .with_style(Properties::default().weight(Weight::Semibold))
-                .with_color(text_color.into())
-                .finish(),
-            )
-            .with_margin_right(6.)
-            .finish(),
-        );
-
-        if state.shows_unsaved_indicator(app) {
-            left_section.add_child(
-                Container::new(
-                    ConstrainedBox::new(
-                        Rect::new()
-                            .with_background_color(accent_color)
-                            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
-                            .finish(),
-                    )
-                    .with_width(7.)
-                    .with_height(7.)
-                    .finish(),
-                )
-                .with_margin_right(8.)
-                .finish(),
-            );
-        }
-
-        if full_path != file_name {
-            left_section.add_child(
-                Shrinkable::new(
-                    1.0,
-                    Text::new_inline(
-                        full_path,
-                        appearance.ui_font_family(),
-                        appearance.ui_font_size() - 1.,
-                    )
-                    .with_color(sub_text_color.into())
-                    .finish(),
-                )
-                .finish(),
-            );
-        }
-
-        let markdown_toggle = match &state.content {
-            DrawerFileContent::Code { code_view, .. } => {
-                code_view.as_ref(app).markdown_mode_segmented_control()
-            }
-            DrawerFileContent::Markdown { notebook_view, .. } => {
-                notebook_view.as_ref(app).markdown_mode_segmented_control()
-            }
-        };
-
-        let mut right_section = Vec::new();
-        if let Some(toggle) = markdown_toggle {
-            right_section.push(
-                Container::new(ChildView::new(toggle).finish())
-                    .with_margin_right(6.)
-                    .finish(),
-            );
-        }
-        if !self.is_maximized(app) {
-            right_section.push(self.render_display_mode_button());
-        }
-        right_section.push(self.render_maximize_pane_button());
-        right_section.push(self.close_button(appearance, app));
-
-        Container::new(
-            ConstrainedBox::new(
-                Flex::row()
-                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
-                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
-                    .with_child(
-                        Clipped::new(Shrinkable::new(1.0, left_section.finish()).finish()).finish(),
-                    )
-                    .with_children(right_section)
-                    .finish(),
-            )
-            .with_height(PANE_HEADER_HEIGHT)
-            .finish(),
-        )
-        .with_border(Border::bottom(1.0).with_border_fill(theme.outline()))
-        .with_padding_left(CONTENT_LEFT_MARGIN)
-        .with_padding_right(CONTENT_RIGHT_MARGIN)
-        .finish()
-    }
-
-    #[cfg(feature = "local_fs")]
-    fn render_file_viewer_content(
-        &self,
-        appearance: &Appearance,
-        app: &AppContext,
-    ) -> Box<dyn Element> {
-        let Some(state) = self.active_drawer_file() else {
-            let close_button = self.close_button(appearance, app);
-            return Flex::column()
-                .with_child(self.render_simple_header(close_button, app))
-                .with_child(Shrinkable::new(1.0, Empty::new().finish()).finish())
-                .finish();
-        };
-
-        let header = self.render_file_viewer_header(state, appearance, app);
-        let body = match &state.content {
-            DrawerFileContent::Code { code_view, .. } => ChildView::new(code_view).finish(),
-            DrawerFileContent::Markdown { notebook_view, .. } => {
-                ChildView::new(notebook_view).finish()
-            }
-        };
-
-        let mut column = Flex::column().with_child(header);
-        if let Some(banner) = self.render_unsaved_changes_banner(state, appearance, app) {
-            column.add_child(banner);
-        }
-        column.add_child(Shrinkable::new(1.0, body).finish());
-        column.finish()
-    }
-
-    fn render_web_browser_header(
-        &self,
-        web: &DrawerWebState,
-        appearance: &Appearance,
-        app: &AppContext,
-    ) -> Box<dyn Element> {
-        let theme = appearance.theme();
-        let bg = theme.background();
-        let text_color = theme.foreground();
-        let sub_text_color = theme.sub_text_color(bg);
+        let sub_text_color = theme.sub_text_color(theme.background());
         let disabled_color =
             warp_core::ui::color::coloru_with_opacity(sub_text_color.into_solid(), 35);
         let ui_builder = appearance.ui_builder();
-
-        let web_state = app.webview_state(self.window_id, web.webview_id);
-        let active_url = if web_state.url.is_empty() {
-            web.initial_url.clone()
-        } else {
-            web_state.url.clone()
-        };
-        let display_title = if !web_state.title.is_empty() {
-            web_state.title.clone()
-        } else {
-            url::Url::parse(&active_url)
-                .ok()
-                .and_then(|u| u.host_str().map(str::to_owned))
-                .unwrap_or_else(|| active_url.clone())
-        };
 
         let back_tooltip = ui_builder.tool_tip("Back".to_string()).build().finish();
         let back_btn = icon_button_with_color(
@@ -2145,6 +2148,251 @@ impl RightPanelView {
         .with_cursor(Cursor::PointingHand)
         .finish();
 
+        [back_btn, forward_btn, reload_btn]
+    }
+
+    fn render_webview_open_external_button(&self, appearance: &Appearance) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let sub_text_color = theme.sub_text_color(theme.background());
+        let external_tooltip = appearance
+            .ui_builder()
+            .tool_tip("Open in external browser".to_string())
+            .build()
+            .finish();
+        icon_button_with_color(
+            appearance,
+            icons::Icon::LinkExternal,
+            false,
+            self.web_open_external_button_mouse_state.clone(),
+            sub_text_color,
+        )
+        .with_tooltip(move || external_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebOpenExternal);
+        })
+        .with_cursor(Cursor::PointingHand)
+        .finish()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_file_viewer_header(
+        &self,
+        state: &DrawerFileState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let text_color = theme.foreground();
+        let sub_text_color = theme.sub_text_color(bg);
+        let accent_color = theme.accent().into_solid();
+
+        let file_name = display_name_with_host(&state.location, app);
+        let full_path = display_path_with_host(&state.location, true, app);
+        let file_icon = icon_from_file_path(&file_name, appearance, ItemHighlightState::Default);
+
+        let html_web_state = match &state.content {
+            DrawerFileContent::HtmlPreview { webview_id, .. } => {
+                Some(app.webview_state(self.window_id, *webview_id))
+            }
+            DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => None,
+        };
+
+        let mut left_section = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Max);
+
+        if let Some(web_state) = &html_web_state {
+            let [back_btn, forward_btn, reload_btn] =
+                self.render_webview_nav_buttons(web_state, appearance);
+            left_section.add_child(back_btn);
+            left_section.add_child(forward_btn);
+            left_section.add_child(Container::new(reload_btn).with_margin_right(6.).finish());
+        }
+
+        left_section.add_child(
+            Container::new(
+                ConstrainedBox::new(file_icon)
+                    .with_width(16.)
+                    .with_height(16.)
+                    .finish(),
+            )
+            .with_margin_right(6.)
+            .finish(),
+        );
+
+        left_section.add_child(
+            Container::new(
+                Text::new_inline(
+                    file_name.clone(),
+                    appearance.ui_font_family(),
+                    appearance.ui_font_size(),
+                )
+                .with_style(Properties::default().weight(Weight::Semibold))
+                .with_color(text_color.into())
+                .finish(),
+            )
+            .with_margin_right(6.)
+            .finish(),
+        );
+
+        if state.shows_unsaved_indicator(app) {
+            left_section.add_child(
+                Container::new(
+                    ConstrainedBox::new(
+                        Rect::new()
+                            .with_background_color(accent_color)
+                            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+                            .finish(),
+                    )
+                    .with_width(7.)
+                    .with_height(7.)
+                    .finish(),
+                )
+                .with_margin_right(8.)
+                .finish(),
+            );
+        }
+
+        let secondary_label = if html_web_state.as_ref().is_some_and(|s| s.is_loading) {
+            format!("Loading · {full_path}")
+        } else if full_path != file_name {
+            full_path
+        } else {
+            String::new()
+        };
+        if !secondary_label.is_empty() {
+            left_section.add_child(
+                Shrinkable::new(
+                    1.0,
+                    Text::new_inline(
+                        secondary_label,
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size() - 1.,
+                    )
+                    .with_color(sub_text_color.into())
+                    .finish(),
+                )
+                .finish(),
+            );
+        }
+
+        let mode_toggle = match &state.content {
+            DrawerFileContent::Code {
+                code_view,
+                html_mode_toggle,
+                ..
+            } => code_view
+                .as_ref(app)
+                .markdown_mode_segmented_control()
+                .or(html_mode_toggle.as_ref()),
+            DrawerFileContent::Markdown { notebook_view, .. } => {
+                notebook_view.as_ref(app).markdown_mode_segmented_control()
+            }
+            DrawerFileContent::HtmlPreview { mode_toggle, .. } => Some(mode_toggle),
+        };
+
+        let mut right_section = Vec::new();
+        if let Some(toggle) = mode_toggle {
+            right_section.push(
+                Container::new(ChildView::new(toggle).finish())
+                    .with_margin_right(6.)
+                    .finish(),
+            );
+        }
+        if html_web_state.is_some() {
+            right_section.push(self.render_webview_open_external_button(appearance));
+        }
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
+        }
+        right_section.push(self.render_maximize_pane_button());
+        right_section.push(self.close_button(appearance, app));
+
+        Container::new(
+            ConstrainedBox::new(
+                Flex::row()
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Clipped::new(Shrinkable::new(1.0, left_section.finish()).finish()).finish(),
+                    )
+                    .with_children(right_section)
+                    .finish(),
+            )
+            .with_height(PANE_HEADER_HEIGHT)
+            .finish(),
+        )
+        .with_border(Border::bottom(1.0).with_border_fill(theme.outline()))
+        .with_padding_left(CONTENT_LEFT_MARGIN)
+        .with_padding_right(CONTENT_RIGHT_MARGIN)
+        .finish()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_file_viewer_content(
+        &self,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some(state) = self.active_drawer_file() else {
+            let close_button = self.close_button(appearance, app);
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button, app))
+                .with_child(Shrinkable::new(1.0, Empty::new().finish()).finish())
+                .finish();
+        };
+
+        let header = self.render_file_viewer_header(state, appearance, app);
+        let body = match &state.content {
+            DrawerFileContent::Code { code_view, .. } => ChildView::new(code_view).finish(),
+            DrawerFileContent::Markdown { notebook_view, .. } => {
+                ChildView::new(notebook_view).finish()
+            }
+            DrawerFileContent::HtmlPreview { webview_id, .. } => {
+                NativeWebViewSurface::new(*webview_id).finish()
+            }
+        };
+
+        let mut column = Flex::column().with_child(header);
+        if let Some(banner) = self.render_unsaved_changes_banner(state, appearance, app) {
+            column.add_child(banner);
+        }
+        column.add_child(Shrinkable::new(1.0, body).finish());
+        column.finish()
+    }
+
+    fn render_web_browser_header(
+        &self,
+        web: &DrawerWebState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let text_color = theme.foreground();
+        let sub_text_color = theme.sub_text_color(bg);
+        let ui_builder = appearance.ui_builder();
+
+        let web_state = app.webview_state(self.window_id, web.webview_id);
+        let active_url = if web_state.url.is_empty() {
+            web.initial_url.clone()
+        } else {
+            web_state.url.clone()
+        };
+        let display_title = if !web_state.title.is_empty() {
+            web_state.title.clone()
+        } else {
+            url::Url::parse(&active_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| active_url.clone())
+        };
+
+        let [back_btn, forward_btn, reload_btn] =
+            self.render_webview_nav_buttons(&web_state, appearance);
+
         let copy_tooltip = ui_builder.tool_tip("Copy URL".to_string()).build().finish();
         let copy_btn = icon_button_with_color(
             appearance,
@@ -2161,24 +2409,7 @@ impl RightPanelView {
         .with_cursor(Cursor::PointingHand)
         .finish();
 
-        let external_tooltip = ui_builder
-            .tool_tip("Open in external browser".to_string())
-            .build()
-            .finish();
-        let external_btn = icon_button_with_color(
-            appearance,
-            icons::Icon::LinkExternal,
-            false,
-            self.web_open_external_button_mouse_state.clone(),
-            sub_text_color,
-        )
-        .with_tooltip(move || external_tooltip)
-        .build()
-        .on_click(|ctx, _, _| {
-            ctx.dispatch_typed_action(RightPanelAction::WebOpenExternal);
-        })
-        .with_cursor(Cursor::PointingHand)
-        .finish();
+        let external_btn = self.render_webview_open_external_button(appearance);
 
         let mut left_section = Flex::row()
             .with_cross_axis_alignment(CrossAxisAlignment::Center)
@@ -3469,18 +3700,18 @@ impl TypedActionView for RightPanelView {
                 self.request_close_panel(ctx);
             }
             RightPanelAction::WebGoBack => {
-                if let Some(web) = self.active_drawer_web() {
-                    ctx.webview_go_back(self.window_id, web.webview_id);
+                if let Some(webview_id) = self.active_webview_id(ctx) {
+                    ctx.webview_go_back(self.window_id, webview_id);
                 }
             }
             RightPanelAction::WebGoForward => {
-                if let Some(web) = self.active_drawer_web() {
-                    ctx.webview_go_forward(self.window_id, web.webview_id);
+                if let Some(webview_id) = self.active_webview_id(ctx) {
+                    ctx.webview_go_forward(self.window_id, webview_id);
                 }
             }
             RightPanelAction::WebReload => {
-                if let Some(web) = self.active_drawer_web() {
-                    ctx.webview_reload(self.window_id, web.webview_id);
+                if let Some(webview_id) = self.active_webview_id(ctx) {
+                    ctx.webview_reload(self.window_id, webview_id);
                 }
             }
             RightPanelAction::WebCopyUrl => {
@@ -3502,7 +3733,8 @@ impl TypedActionView for RightPanelView {
                         .get(&pane_group_id)
                         .and_then(|state| match &state.content {
                             DrawerFileContent::Code { code_view, .. } => Some(code_view.clone()),
-                            DrawerFileContent::Markdown { .. } => None,
+                            DrawerFileContent::Markdown { .. }
+                            | DrawerFileContent::HtmlPreview { .. } => None,
                         });
                 if let Some(code_view) = code_view {
                     let right_panel_handle = ctx.handle();
@@ -3544,6 +3776,18 @@ impl TypedActionView for RightPanelView {
                     && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
                 {
                     state.pending_action = None;
+                    let html_toggle = match &state.content {
+                        DrawerFileContent::Code {
+                            html_mode_toggle, ..
+                        } => html_mode_toggle.clone(),
+                        DrawerFileContent::Markdown { .. }
+                        | DrawerFileContent::HtmlPreview { .. } => None,
+                    };
+                    if let Some(toggle) = html_toggle {
+                        toggle.update(ctx, |view, ctx| {
+                            view.set_selected_mode(MarkdownDisplayMode::Raw, ctx);
+                        });
+                    }
                     let content_ref = &self.drawer_files[&pane_group_id].content;
                     Self::focus_drawer_content(content_ref, ctx);
                     ctx.notify();

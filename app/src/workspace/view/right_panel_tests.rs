@@ -24,6 +24,38 @@ fn is_http_or_https_url_filters_schemes() {
 }
 
 #[test]
+#[cfg(feature = "local_fs")]
+fn local_html_file_path_from_url_matches_only_local_html_files() {
+    assert_eq!(
+        local_html_file_path_from_url("file:///tmp/report.html"),
+        Some(PathBuf::from("/tmp/report.html"))
+    );
+    assert_eq!(
+        local_html_file_path_from_url("file:///tmp/page.HTM"),
+        Some(PathBuf::from("/tmp/page.HTM"))
+    );
+    assert_eq!(
+        local_html_file_path_from_url("file:///tmp/my%20report.html?tab=1#summary"),
+        Some(PathBuf::from("/tmp/my report.html"))
+    );
+    assert_eq!(
+        local_html_file_path_from_url("https://example.com/index.html"),
+        None
+    );
+    assert_eq!(local_html_file_path_from_url("file:///tmp/readme.md"), None);
+    assert_eq!(local_html_file_path_from_url("not a url"), None);
+}
+
+#[test]
+#[cfg(feature = "local_fs")]
+fn file_url_for_local_path_round_trips_special_characters() {
+    let path = PathBuf::from("/tmp/dir with spaces/报告.html");
+    let url = file_url_for_local_path(&path).expect("absolute local path should convert to URL");
+    assert!(url.starts_with("file:///tmp/dir%20with%20spaces/"));
+    assert_eq!(local_html_file_path_from_url(&url), Some(path));
+}
+
+#[test]
 fn disambiguate_repo_names_prefixes_parent_only_on_collisions() {
     let repo_a = LocalOrRemotePath::Local(PathBuf::from("/ws/services/api"));
     let repo_b = LocalOrRemotePath::Local(PathBuf::from("/ws/legacy/api"));

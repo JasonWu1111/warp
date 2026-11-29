@@ -20,6 +20,9 @@ const MARKDOWN_FILE_NAMES: &[&str] = &["README", "CHANGELOG", "LICENSE"];
 /// File extension for Jupyter notebook files.
 const JUPYTER_NOTEBOOK_EXTENSION: &str = "ipynb";
 
+/// File extensions for HTML files.
+const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
+
 /// Checks if a buffer appears to contain binary content.
 /// Returns true if the buffer appears to be binary, false if it appears to be text.
 pub fn is_buffer_binary(buffer: &[u8]) -> bool {
@@ -149,6 +152,15 @@ pub fn is_jupyter_notebook_file(path: impl AsRef<Path>) -> bool {
     path.as_ref()
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case(JUPYTER_NOTEBOOK_EXTENSION))
+}
+
+/// Returns true if `path` has an HTML file extension (`.html` or `.htm`).
+pub fn is_html_file(path: impl AsRef<Path>) -> bool {
+    path.as_ref().extension().is_some_and(|ext| {
+        HTML_EXTENSIONS
+            .iter()
+            .any(|html_ext| ext.eq_ignore_ascii_case(html_ext))
+    })
 }
 
 /// Determines if a file is likely to be a text file based on its filename.

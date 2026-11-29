@@ -545,7 +545,9 @@ use crate::workspace::view::orchestration_launch_modal::{
     OrchestrationLaunchModal, OrchestrationLaunchModalEvent,
 };
 #[cfg(feature = "local_fs")]
-use crate::workspace::view::right_panel::{DrawerFileRequest, DrawerFileTargetKind};
+use crate::workspace::view::right_panel::{
+    DrawerFileRequest, DrawerFileTargetKind, file_url_for_local_path, local_html_file_path_from_url,
+};
 use crate::workspace::view::right_panel::{
     RightDrawerDisplayMode, RightPanelEvent, RightPanelMode, RightPanelView,
 };
@@ -6685,6 +6687,28 @@ impl Workspace {
                     ctx,
                 );
             }
+            FileTarget::HtmlViewer(layout) => {
+                if line_col.is_none()
+                    && !path.is_dir()
+                    && self.should_open_file_in_right_drawer(layout, ctx)
+                    && ctx.supports_embedded_webview(ctx.window_id())
+                    && file_url_for_local_path(&path).is_some()
+                {
+                    self.open_file_in_right_drawer(
+                        DrawerFileRequest {
+                            location: LocalOrRemotePath::Local(path),
+                            kind: DrawerFileTargetKind::HtmlPreview {
+                                code_source,
+                                initial_url: None,
+                            },
+                        },
+                        ctx,
+                    );
+                } else {
+                    let open_as_preview = false;
+                    self.open_code(code_source, layout, line_col, open_as_preview, &[], ctx);
+                }
+            }
             FileTarget::EnvEditor => {
                 let editor_value: Option<String> = self
                     .get_active_session(ctx)
@@ -9969,6 +9993,25 @@ impl Workspace {
     }
 
     fn open_url_in_right_drawer(&mut self, url: String, ctx: &mut ViewContext<Self>) {
+        #[cfg(feature = "local_fs")]
+        if let Some(path) = local_html_file_path_from_url(&url) {
+            self.open_file_in_right_drawer(
+                DrawerFileRequest {
+                    location: LocalOrRemotePath::Local(path.clone()),
+                    kind: DrawerFileTargetKind::HtmlPreview {
+                        code_source: CodeSource::Link {
+                            path,
+                            range_start: None,
+                            range_end: None,
+                        },
+                        initial_url: Some(url),
+                    },
+                },
+                ctx,
+            );
+            return;
+        }
+
         let pane_group = self.active_tab_pane_group().clone();
         let pane_group_id = pane_group.id();
         let is_maximized = pane_group.as_ref(ctx).is_right_panel_maximized;
@@ -10030,6 +10073,12 @@ impl Workspace {
                 code_source,
             } => {
                 let pane = FilePane::new(Some(request.location), session, code_source, ctx);
+                pane_group.update(ctx, |pg, ctx| {
+                    pg.add_pane_with_direction(Direction::Right, pane, true, ctx);
+                });
+            }
+            DrawerFileTargetKind::HtmlPreview { code_source, .. } => {
+                let pane = CodePane::new(code_source, None, ctx);
                 pane_group.update(ctx, |pg, ctx| {
                     pg.add_pane_with_direction(Direction::Right, pane, true, ctx);
                 });
