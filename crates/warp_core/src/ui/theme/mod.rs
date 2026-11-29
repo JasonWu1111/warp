@@ -648,6 +648,11 @@ impl WarpTheme {
     pub fn background_image(&self) -> Option<Image> {
         self.background_image.clone()
     }
+
+    pub fn with_background_image(mut self, background_image: Option<Image>) -> Self {
+        self.background_image = background_image;
+        self
+    }
 }
 
 #[cfg(any(test, feature = "test-util"))]

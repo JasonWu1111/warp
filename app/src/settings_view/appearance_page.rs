@@ -9,16 +9,17 @@ use enum_iterator::all;
 use warp_core::ui::theme::color::internal_colors;
 use warp_errors::{report_error, report_if_error};
 use warp_util::path::user_friendly_path;
+use warpui::assets::asset_cache::AssetSource;
 use warpui::elements::{
-    Align, Border, ChildView, Clipped, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
-    DEFAULT_UI_LINE_HEIGHT_RATIO, Dismiss, Element, Empty, Fill, Flex, FormattedTextElement,
-    Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement, Radius,
-    Shrinkable, Text, Wrap,
+    Align, Border, CacheOption, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
+    CrossAxisAlignment, DEFAULT_UI_LINE_HEIGHT_RATIO, Dismiss, Element, Empty, Fill, Flex,
+    FormattedTextElement, Hoverable, Image as UiImage, MainAxisAlignment, MainAxisSize,
+    MouseStateHandle, ParentElement, Radius, Shrinkable, Text, Wrap,
 };
 use warpui::fonts::{FamilyId, FontInfo, Weight};
 use warpui::keymap::{ContextPredicate, FixedBinding};
 use warpui::platform::{
-    Cursor, FilePickerConfiguration, GraphicsBackend, SystemTheme, WindowBackdrop,
+    Cursor, FilePickerConfiguration, FileType, GraphicsBackend, SystemTheme, WindowBackdrop,
 };
 use warpui::rendering::ThinStrokes;
 use warpui::ui_components::button::ButtonVariant;
@@ -59,12 +60,16 @@ use crate::server::telemetry::{InputUXChangeOrigin, TelemetryEvent};
 use crate::settings::app_icon::{AppIcon, AppIconSettings, ShowDockIconState};
 use crate::settings::{
     AIFontName, AISettings, AppEditorSettings, CodeSettings, CursorBlink, CursorBlinkEnabled,
-    CursorDisplayType, DEFAULT_MONOSPACE_FONT_NAME, EnforceMinimumContrast, FocusPaneOnHover,
-    FontSettings, FontSettingsChangedEvent, GPUSettings, InputBoxType, InputModeSettings,
-    InputModeState, InputSettings, InputSettingsChangedEvent, MonospaceFontName, PaneSettings,
+    CursorDisplayType, CustomBackgroundImageOpacity, CustomBackgroundImagePath,
+    DEFAULT_MONOSPACE_FONT_NAME, EnforceMinimumContrast, FocusPaneOnHover, FontSettings,
+    FontSettingsChangedEvent, GPUSettings, InputBoxType, InputModeSettings, InputModeState,
+    InputSettings, InputSettingsChangedEvent, MonospaceFontName, PaneSettings,
     ShouldDimInactivePanes, ThemeSettings, UseSystemTheme, UseThinStrokes, active_theme_kind,
+    custom_background_image_display_name, resolve_custom_background_image_path,
     respect_system_theme,
 };
+#[cfg(feature = "local_fs")]
+use crate::settings::{copy_custom_background_image, remove_managed_custom_background_image};
 use crate::terminal::block_list_viewport::InputMode;
 use crate::terminal::blockgrid_element::BlockGridElement;
 use crate::terminal::ligature_settings::{LigatureRenderingEnabled, LigatureSettings};
@@ -83,13 +88,14 @@ use crate::ui_components::color_dot::{TAB_COLOR_OPTIONS, render_color_dot};
 use crate::ui_components::icons::Icon;
 use crate::user_config::WarpConfig;
 use crate::util::bindings;
-use crate::view_components::action_button::{ActionButton, ButtonSize, NakedTheme};
-use crate::view_components::{Dropdown, DropdownItem, FilterableDropdown};
+use crate::view_components::action_button::{
+    ActionButton, ButtonSize, DangerSecondaryTheme, NakedTheme, SecondaryTheme,
+};
+use crate::view_components::{DismissibleToast, Dropdown, DropdownItem, FilterableDropdown};
 use crate::window_settings::{
     BackgroundBackdrop, BackgroundBlurRadius, BackgroundOpacity, LeftPanelVisibilityAcrossTabs,
     OpenWindowsAtCustomSize, WindowSettings, WindowSettingsChangedEvent, ZoomLevel,
 };
-use crate::workspace::WorkspaceAction;
 use crate::workspace::header_toolbar_editor::HeaderToolbarInlineEditor;
 use crate::workspace::tab_settings::{
     DirectoryTabColor, HideTitleBarSearchBarInVerticalTabs, PreserveActiveTabColor,
@@ -97,6 +103,7 @@ use crate::workspace::tab_settings::{
     TabSettings, TabSettingsChangedEvent, UseLatestUserPromptAsConversationTitleInTabNames,
     UseVerticalTabs, WorkspaceDecorationVisibility, canonical_directory_key,
 };
+use crate::workspace::{ToastStack, WorkspaceAction};
 use crate::{send_telemetry_from_ctx, themes};
 
 const FONT_SIZE_INPUT_BOX_WIDTH: f32 = 80.;
@@ -520,6 +527,10 @@ pub enum AppearancePageAction {
     RemoveDefaultDirectoryTabColor {
         path: PathBuf,
     },
+    ChooseCustomBackgroundImage,
+    ClearCustomBackgroundImage,
+    SetCustomBackgroundImageOpacity(f32),
+    CustomBackgroundImageOpacityDragged(f32),
 }
 
 pub struct AppearanceSettingsPageView {
@@ -776,6 +787,11 @@ impl TypedActionView for AppearanceSettingsPageView {
                     let _ = settings.directory_tab_colors.set_value(new_value, ctx);
                 });
                 ctx.notify();
+            }
+            ChooseCustomBackgroundImage => self.choose_custom_background_image(ctx),
+            ClearCustomBackgroundImage => self.clear_custom_background_image(ctx),
+            SetCustomBackgroundImageOpacity(val) | CustomBackgroundImageOpacityDragged(val) => {
+                self.set_custom_background_image_opacity(*val, ctx);
             }
         }
     }
@@ -1355,13 +1371,19 @@ impl AppearanceSettingsPageView {
     }
 
     fn build_page(ctx: &mut ViewContext<Self>) -> PageType<Self> {
-        let mut categories = vec![Category::new(
-            "Themes",
-            vec![
-                Box::new(CreateCustomThemeWidget::default()),
-                Box::new(ThemeSelectWidget::default()),
-            ],
-        )];
+        let mut theme_widgets: Vec<Box<dyn SettingsWidget<View = Self>>> = vec![
+            Box::new(CreateCustomThemeWidget::default()),
+            Box::new(ThemeSelectWidget::default()),
+        ];
+        if cfg!(feature = "local_fs")
+            && ThemeSettings::as_ref(ctx)
+                .custom_background_image_path
+                .is_supported_on_current_platform()
+        {
+            theme_widgets.push(Box::new(CustomBackgroundImageWidget::new(ctx)));
+        }
+
+        let mut categories = vec![Category::new("Themes", theme_widgets)];
 
         if AppIconSettings::as_ref(ctx).is_supported_on_current_platform() {
             categories.push(Category::new(
@@ -1913,6 +1935,99 @@ impl AppearanceSettingsPageView {
                 window_settings
                     .background_opacity
                     .set_value(opacity_value as u8, ctx)
+            );
+        });
+        ctx.notify();
+    }
+
+    #[cfg_attr(not(feature = "local_fs"), allow(unused))]
+    fn choose_custom_background_image(&mut self, ctx: &mut ViewContext<Self>) {
+        let window_id = self.window_id;
+        ctx.open_file_picker(
+            move |result, ctx| match result {
+                Ok(paths) => {
+                    let Some(path_string) = paths.into_iter().next() else {
+                        return;
+                    };
+                    #[cfg(feature = "local_fs")]
+                    match copy_custom_background_image(&PathBuf::from(path_string)) {
+                        Ok(managed_file_name) => {
+                            let previous_path = ThemeSettings::as_ref(ctx)
+                                .custom_background_image_path
+                                .value()
+                                .clone();
+                            ThemeSettings::handle(ctx).update(ctx, |theme_settings, ctx| {
+                                report_if_error!(
+                                    theme_settings
+                                        .custom_background_image_path
+                                        .set_value(Some(managed_file_name.clone()), ctx)
+                                );
+                            });
+                            if let Some(prev) = previous_path
+                                && prev != managed_file_name
+                            {
+                                remove_managed_custom_background_image(&prev);
+                            }
+                            ctx.notify();
+                        }
+                        Err(err) => {
+                            ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                                toast_stack.add_ephemeral_toast(
+                                    DismissibleToast::error(format!("{err}")),
+                                    window_id,
+                                    ctx,
+                                );
+                            });
+                        }
+                    }
+                }
+                Err(err) => {
+                    ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                        toast_stack.add_ephemeral_toast(
+                            DismissibleToast::error(format!("{err}")),
+                            window_id,
+                            ctx,
+                        );
+                    });
+                }
+            },
+            FilePickerConfiguration::new().set_allowed_file_types(vec![FileType::Image]),
+        );
+    }
+
+    fn clear_custom_background_image(&mut self, ctx: &mut ViewContext<Self>) {
+        let previous_path = ThemeSettings::as_ref(ctx)
+            .custom_background_image_path
+            .value()
+            .clone();
+        ThemeSettings::handle(ctx).update(ctx, |theme_settings, ctx| {
+            report_if_error!(
+                theme_settings
+                    .custom_background_image_path
+                    .set_value(None, ctx)
+            );
+        });
+        #[cfg(feature = "local_fs")]
+        if let Some(prev) = previous_path {
+            remove_managed_custom_background_image(&prev);
+        }
+        ctx.notify();
+    }
+
+    fn set_custom_background_image_opacity(
+        &mut self,
+        opacity_value: f32,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let opacity = opacity_value.round().clamp(
+            CustomBackgroundImageOpacity::MIN as f32,
+            CustomBackgroundImageOpacity::MAX as f32,
+        ) as u8;
+        ThemeSettings::handle(ctx).update(ctx, |theme_settings, ctx| {
+            report_if_error!(
+                theme_settings
+                    .custom_background_image_opacity
+                    .set_value(opacity, ctx)
             );
         });
         ctx.notify();
@@ -2868,7 +2983,16 @@ impl ThemeSelectWidget {
         is_selected: bool,
         app: &AppContext,
     ) -> Box<dyn Element> {
-        let theme: WarpTheme = WarpConfig::as_ref(app).theme_config().theme(&theme_kind);
+        let mut theme: WarpTheme = WarpConfig::as_ref(app).theme_config().theme(&theme_kind);
+        if ThemeSettings::as_ref(app)
+            .custom_background_image_path
+            .value()
+            .as_deref()
+            .is_some_and(|path| !path.trim().is_empty())
+            && let Some(active_bg_image) = appearance.theme().background_image()
+        {
+            theme = theme.with_background_image(Some(active_bg_image));
+        }
         let mode_ui_label = match theme_chooser_mode {
             ThemeChooserMode::SystemLight => "Light",
             ThemeChooserMode::SystemDark => "Dark",
@@ -3033,6 +3157,259 @@ impl SettingsWidget for ThemeSelectWidget {
                     .with_margin_bottom(25.)
                     .finish(),
             )
+            .finish()
+    }
+}
+
+struct CustomBackgroundImageWidget {
+    choose_image_button: ViewHandle<ActionButton>,
+    change_image_button: ViewHandle<ActionButton>,
+    clear_image_button: ViewHandle<ActionButton>,
+    opacity_slider_state: SliderStateHandle,
+}
+
+impl CustomBackgroundImageWidget {
+    fn new<V: View>(ctx: &mut ViewContext<V>) -> Self {
+        let choose_image_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Choose image", SecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AppearancePageAction::ChooseCustomBackgroundImage);
+                })
+        });
+        let change_image_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Change image", SecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AppearancePageAction::ChooseCustomBackgroundImage);
+                })
+        });
+        let clear_image_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Clear", DangerSecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(AppearancePageAction::ClearCustomBackgroundImage);
+                })
+        });
+
+        Self {
+            choose_image_button,
+            change_image_button,
+            clear_image_button,
+            opacity_slider_state: Default::default(),
+        }
+    }
+}
+
+impl SettingsWidget for CustomBackgroundImageWidget {
+    type View = AppearanceSettingsPageView;
+
+    fn search_terms(&self) -> &str {
+        "custom background image wallpaper photo picture upload theme opacity"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme_settings = ThemeSettings::as_ref(app);
+        let stored_path = theme_settings
+            .custom_background_image_path
+            .value()
+            .as_deref()
+            .filter(|path| !path.trim().is_empty());
+        let has_custom_image = stored_path.is_some();
+
+        let action_buttons: Box<dyn Element> = if has_custom_image {
+            Flex::row()
+                .with_spacing(8.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                .with_child(ChildView::new(&self.change_image_button).finish())
+                .with_child(ChildView::new(&self.clear_image_button).finish())
+                .finish()
+        } else {
+            ChildView::new(&self.choose_image_button).finish()
+        };
+
+        let mut column = Flex::column()
+            .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+            .with_child(render_body_item::<AppearancePageAction>(
+                "Background image".into(),
+                None,
+                LocalOnlyIconState::for_setting(
+                    CustomBackgroundImagePath::storage_key(),
+                    CustomBackgroundImagePath::sync_to_cloud(),
+                    &mut view.local_only_icon_tooltip_states.borrow_mut(),
+                    app,
+                ),
+                ToggleState::Enabled,
+                appearance,
+                action_buttons,
+                None,
+            ))
+            .with_child(
+                appearance
+                    .ui_builder()
+                    .span(
+                        "Overlay a custom image (PNG, JPG, WebP, GIF) on top of your active theme."
+                            .to_string(),
+                    )
+                    .with_style(
+                        UiComponentStyles::default().set_margin(Coords::default().bottom(10.)),
+                    )
+                    .build()
+                    .finish(),
+            );
+
+        if let Some(stored_path) = stored_path {
+            let theme = appearance.theme();
+            let display_name = custom_background_image_display_name(stored_path);
+            let active_bg_image = theme.background_image();
+            let resolved_expected = resolve_custom_background_image_path(stored_path);
+            let loaded_bg_image = active_bg_image.filter(|img| {
+                matches!(
+                    &img.source,
+                    AssetSource::LocalFile { path, .. }
+                        if path == &resolved_expected.to_string_lossy()
+                )
+            });
+
+            let mut preview_row = Flex::row()
+                .with_spacing(12.)
+                .with_cross_axis_alignment(CrossAxisAlignment::Center);
+
+            if let Some(bg_image) = loaded_bg_image {
+                preview_row.add_child(
+                    Container::new(
+                        ConstrainedBox::new(
+                            UiImage::new(bg_image.source(), CacheOption::BySize)
+                                .cover()
+                                .first_frame_preview()
+                                .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                                .finish(),
+                        )
+                        .with_width(88.)
+                        .with_height(54.)
+                        .finish(),
+                    )
+                    .with_border(Border::all(1.).with_border_fill(theme.outline()))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                    .finish(),
+                );
+                preview_row.add_child(
+                    Shrinkable::new(
+                        1.,
+                        Flex::column()
+                            .with_spacing(4.)
+                            .with_child(
+                                appearance
+                                    .ui_builder()
+                                    .span(display_name)
+                                    .with_style(
+                                        UiComponentStyles::default().set_font_weight(Weight::Bold),
+                                    )
+                                    .build()
+                                    .finish(),
+                            )
+                            .with_child(
+                                Text::new(
+                                    "Applied over your current theme",
+                                    appearance.ui_font_family(),
+                                    CONTENT_FONT_SIZE,
+                                )
+                                .with_color(theme.sub_text_color(theme.background()).into())
+                                .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+                );
+            } else {
+                preview_row.add_child(
+                    Shrinkable::new(
+                        1.,
+                        Flex::column()
+                            .with_spacing(4.)
+                            .with_child(
+                                appearance
+                                    .ui_builder()
+                                    .span(display_name)
+                                    .with_style(
+                                        UiComponentStyles::default().set_font_weight(Weight::Bold),
+                                    )
+                                    .build()
+                                    .finish(),
+                            )
+                            .with_child(
+                                Text::new(
+                                    "Image file not found on disk. Choose a new image or clear it.",
+                                    appearance.ui_font_family(),
+                                    CONTENT_FONT_SIZE,
+                                )
+                                .with_color(theme.ui_error_color())
+                                .finish(),
+                            )
+                            .finish(),
+                    )
+                    .finish(),
+                );
+            }
+
+            column.add_child(
+                Container::new(preview_row.finish())
+                    .with_background(internal_colors::fg_overlay_1(theme))
+                    .with_border(Border::all(1.).with_border_fill(theme.outline()))
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(6.)))
+                    .with_uniform_padding(10.)
+                    .with_margin_bottom(12.)
+                    .finish(),
+            );
+
+            let opacity_value = *theme_settings.custom_background_image_opacity.value();
+            column.add_child(render_body_item::<AppearancePageAction>(
+                format!("Background image opacity: {opacity_value}%"),
+                None,
+                LocalOnlyIconState::for_setting(
+                    CustomBackgroundImageOpacity::storage_key(),
+                    CustomBackgroundImageOpacity::sync_to_cloud(),
+                    &mut view.local_only_icon_tooltip_states.borrow_mut(),
+                    app,
+                ),
+                ToggleState::Enabled,
+                appearance,
+                appearance
+                    .ui_builder()
+                    .slider(self.opacity_slider_state.clone())
+                    .with_range(
+                        CustomBackgroundImageOpacity::MIN as f32
+                            ..CustomBackgroundImageOpacity::MAX as f32,
+                    )
+                    .with_default_value(opacity_value as f32)
+                    .with_style(UiComponentStyles {
+                        width: Some(OPACITY_SLIDER_WIDTH),
+                        margin: Some(Coords::default().top(3.).bottom(3.)),
+                        ..Default::default()
+                    })
+                    .on_drag(|ctx, _, val| {
+                        ctx.dispatch_typed_action(
+                            AppearancePageAction::CustomBackgroundImageOpacityDragged(val),
+                        )
+                    })
+                    .on_change(|ctx, _, val| {
+                        ctx.dispatch_typed_action(
+                            AppearancePageAction::SetCustomBackgroundImageOpacity(val),
+                        )
+                    })
+                    .build()
+                    .finish(),
+                None,
+            ));
+        }
+
+        Container::new(column.finish())
+            .with_margin_bottom(16.)
             .finish()
     }
 }
@@ -5609,3 +5986,7 @@ impl From<ViewHandle<AppearanceSettingsPageView>> for SettingsPageViewHandle {
         SettingsPageViewHandle::Appearance(view_handle)
     }
 }
+
+#[cfg(test)]
+#[path = "appearance_page_tests.rs"]
+mod tests;

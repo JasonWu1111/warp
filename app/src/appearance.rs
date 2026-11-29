@@ -20,7 +20,7 @@ pub use warp_core::ui::appearance::{Appearance, AppearanceEvent};
 use crate::ASSETS;
 use crate::settings::{
     FontSettings, FontSettingsChangedEvent, MonospaceFontSize, Settings, ThemeSettings,
-    active_theme_kind,
+    active_theme_kind, apply_custom_background_image,
 };
 use crate::themes::theme::{ThemeKind, WarpTheme};
 
@@ -133,10 +133,15 @@ impl AppearanceManager {
 
     pub fn refresh_theme_state(&mut self, ctx: &mut ModelContext<Self>) {
         let new_theme = if let Some(transient_theme) = self.transient_theme.as_ref() {
-            transient_theme.clone()
+            if transient_theme.background_image().is_some() {
+                transient_theme.clone()
+            } else {
+                apply_custom_background_image(transient_theme.clone(), ThemeSettings::as_ref(ctx))
+            }
         } else {
             let theme_kind = active_theme_kind(ThemeSettings::as_ref(ctx), ctx);
-            Settings::theme_for_theme_kind(&theme_kind, ctx)
+            let base_theme = Settings::theme_for_theme_kind(&theme_kind, ctx);
+            apply_custom_background_image(base_theme, ThemeSettings::as_ref(ctx))
         };
 
         #[cfg(target_family = "wasm")]
@@ -419,7 +424,8 @@ fn build_appearance(ctx: &mut AppContext) -> Appearance {
     let line_height_ratio = *FontSettings::as_ref(ctx).line_height_ratio.value();
 
     let theme_kind = active_theme_kind(ThemeSettings::as_ref(ctx), ctx);
-    let theme = Settings::theme_for_theme_kind(&theme_kind, ctx);
+    let base_theme = Settings::theme_for_theme_kind(&theme_kind, ctx);
+    let theme = apply_custom_background_image(base_theme, ThemeSettings::as_ref(ctx));
     #[cfg(target_family = "wasm")]
     emit_theme_background_event(&theme);
 
