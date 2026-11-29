@@ -212,3 +212,34 @@ fn format_multi_repo_diff_tooltip_lists_disambiguated_breakdown() {
         "Code review (3 repos · ⌘⇧G)\nservices/api: +637 -0\nlegacy/api: +3 -1\ndocs: 1 file"
     );
 }
+
+#[test]
+#[cfg(feature = "local_fs")]
+fn is_shell_command_running_distinguishes_idle_from_active_commands() {
+    // Idle prompt or empty pre-bootstrap block should not trigger confirmation.
+    assert!(!is_shell_command_running(false, false, false, ""));
+    assert!(!is_shell_command_running(false, false, false, "ls -la"));
+    assert!(!is_shell_command_running(false, false, true, "   "));
+
+    // Active command, long-running command, or alt-screen TUI must trigger confirmation.
+    assert!(is_shell_command_running(false, false, true, "sleep 30"));
+    assert!(is_shell_command_running(false, true, false, ""));
+    assert!(is_shell_command_running(true, false, false, ""));
+}
+
+#[test]
+#[cfg(feature = "local_fs")]
+fn format_shell_close_confirmation_message_handles_named_and_unnamed_commands() {
+    assert_eq!(
+        format_shell_close_confirmation_message(Some("pnpm dev")),
+        "\"pnpm dev\" is currently running in this shell. Closing it will terminate the running process."
+    );
+    assert_eq!(
+        format_shell_close_confirmation_message(Some("   ")),
+        "A command is currently running in this shell. Closing it will terminate the running process."
+    );
+    assert_eq!(
+        format_shell_close_confirmation_message(None),
+        "A command is currently running in this shell. Closing it will terminate the running process."
+    );
+}

@@ -21372,6 +21372,22 @@ impl TerminalView {
         ctx.notify();
     }
 
+    pub(crate) fn focus_for_drawer(&mut self, ctx: &mut ViewContext<Self>) {
+        let should_focus_terminal = {
+            let model = self.model.lock();
+            model.is_alt_screen_active()
+                || model
+                    .block_list()
+                    .active_block()
+                    .is_active_and_long_running()
+        };
+        if should_focus_terminal {
+            self.focus_terminal(ctx);
+        } else {
+            self.focus_input_box(ctx);
+        }
+    }
+
     fn focus_input_box(&mut self, ctx: &mut ViewContext<Self>) {
         // Only clear selected blocks and text if we're not in AI mode since in AI mode we don't want to clear
         // the selected blocks or text (context) when we focus the input.

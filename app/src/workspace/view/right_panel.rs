@@ -5,15 +5,23 @@ use std::sync::Arc;
 use dunce::canonicalize;
 use itertools::Itertools;
 use pathfinder_color::ColorU;
+#[cfg(feature = "local_fs")]
+use pathfinder_geometry::vector::vec2f;
 use warp_core::features::FeatureFlag;
 use warp_core::ui::Icon;
+#[cfg(feature = "local_fs")]
+use warp_core::ui::theme::Fill as ThemeFill;
 use warp_errors::report_error;
 #[cfg(feature = "local_fs")]
 use warp_files::{FileModel, FileModelEvent};
 #[cfg(feature = "local_fs")]
 use warp_util::file::FileId;
 use warp_util::path::LineAndColumnArg;
+#[cfg(feature = "local_fs")]
+use warp_util::path::user_friendly_path;
 use warpui::clipboard::ClipboardContent;
+#[cfg(feature = "local_fs")]
+use warpui::elements::{Align, OffsetPositioning, ParentAnchor, ParentOffsetBounds, Stack};
 use warpui::elements::{
     Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
     CrossAxisAlignment, DispatchEventResult, DragBarSide, DropShadow, Element, Empty, EventHandler,
@@ -25,6 +33,8 @@ use warpui::fonts::{Properties, Weight};
 use warpui::keymap::EditableBinding;
 use warpui::platform::Cursor;
 use warpui::ui_components::components::UiComponent;
+#[cfg(feature = "local_fs")]
+use warpui::ui_components::components::{Coords, UiComponentStyles};
 use warpui::{
     AppContext, Entity, EntityId, ModelHandle, SingletonEntity, TypedActionView, View, ViewContext,
     ViewHandle, WeakViewHandle, WindowId,
@@ -68,6 +78,8 @@ use crate::search::ItemHighlightState;
 use crate::search::files::icon::icon_from_file_path;
 use crate::settings::{AISettings, AISettingsChangedEvent};
 use crate::terminal::CLIAgent;
+#[cfg(feature = "local_fs")]
+use crate::terminal::TerminalManager;
 use crate::terminal::cli_agent_sessions::CLIAgentSessionsModel;
 #[cfg(feature = "local_fs")]
 use crate::terminal::general_settings::GeneralSettings;
@@ -75,8 +87,12 @@ use crate::terminal::input::MenuPositioning;
 #[cfg(feature = "local_fs")]
 use crate::terminal::model::session::Session;
 use crate::terminal::resizable_data::{ModalType, ResizableData};
+#[cfg(feature = "local_fs")]
+use crate::terminal::view::Event as TerminalEvent;
 use crate::terminal::view::TerminalView;
 use crate::ui_components::buttons::icon_button_with_color;
+#[cfg(feature = "local_fs")]
+use crate::ui_components::dialog::{Dialog, dialog_styles};
 use crate::ui_components::icons;
 use crate::util::bindings::{CustomAction, keybinding_name_to_display_string};
 #[cfg(feature = "local_fs")]
@@ -87,7 +103,7 @@ use crate::util::path::{display_name_with_host, display_path_with_host};
 use crate::view_components::action_button::{ActionButton, PaneHeaderTheme};
 #[cfg(feature = "local_fs")]
 use crate::view_components::action_button::{
-    ButtonSize, NakedTheme, PrimaryTheme, SecondaryTheme, TooltipAlignment,
+    ButtonSize, DangerSecondaryTheme, NakedTheme, PrimaryTheme, SecondaryTheme, TooltipAlignment,
 };
 use crate::view_components::{Dropdown, DropdownItem};
 #[cfg(feature = "local_fs")]
@@ -652,6 +668,7 @@ pub enum RightPanelMode {
     CodeReview,
     FileViewer,
     WebBrowser,
+    Shell,
 }
 
 /// Returns true for `http://` and `https://` URLs eligible to open in the embedded browser drawer.
@@ -781,6 +798,82 @@ enum PendingDrawerAction {
         diff_state_model: ModelHandle<DiffStateModel>,
     },
     SwitchToWebUrl(String),
+    SwitchToShell {
+        cwd: Option<PathBuf>,
+    },
+}
+
+#[cfg(feature = "local_fs")]
+enum PendingShellCloseAction {
+    CloseDrawer,
+    SwitchToCodeReview {
+        repo_path: Option<LocalOrRemotePath>,
+        diff_state_model: ModelHandle<DiffStateModel>,
+    },
+    SwitchToFile(DrawerFileRequest),
+    SwitchToWebUrl(String),
+}
+
+#[cfg(feature = "local_fs")]
+pub(crate) fn is_shell_command_running(
+    is_alt_screen_active: bool,
+    is_active_and_long_running: bool,
+    is_executing: bool,
+    command_text: &str,
+) -> bool {
+    is_alt_screen_active
+        || is_active_and_long_running
+        || (is_executing && !command_text.trim().is_empty())
+}
+
+#[cfg(feature = "local_fs")]
+pub(crate) fn format_shell_close_confirmation_message(running_command: Option<&str>) -> String {
+    match running_command.map(str::trim).filter(|cmd| !cmd.is_empty()) {
+        Some(cmd) => format!(
+            "\"{cmd}\" is currently running in this shell. Closing it will terminate the running process."
+        ),
+        None => {
+            "A command is currently running in this shell. Closing it will terminate the running process."
+                .to_string()
+        }
+    }
+}
+
+#[cfg(feature = "local_fs")]
+struct DrawerShellState {
+    /// Declared before `terminal_view` so the PTY event loop stops before the view drops.
+    _terminal_manager: ModelHandle<Box<dyn TerminalManager>>,
+    terminal_view: ViewHandle<TerminalView>,
+    initial_cwd: Option<PathBuf>,
+    pending_close: Option<PendingShellCloseAction>,
+}
+
+#[cfg(feature = "local_fs")]
+impl DrawerShellState {
+    fn running_command(&self, app: &AppContext) -> Option<String> {
+        let model = self.terminal_view.as_ref(app).model.lock();
+        let active_block = model.block_list().active_block();
+        let command_text = active_block.command_to_string();
+        if is_shell_command_running(
+            model.is_alt_screen_active(),
+            active_block.is_active_and_long_running(),
+            active_block.is_executing(),
+            &command_text,
+        ) {
+            Some(command_text.trim().to_owned())
+        } else {
+            None
+        }
+    }
+
+    fn display_cwd(&self, app: &AppContext) -> Option<String> {
+        let live_cwd = self.terminal_view.as_ref(app).pwd().map(PathBuf::from);
+        let path = live_cwd.or_else(|| self.initial_cwd.clone())?;
+        let home = dirs::home_dir();
+        let path_str = path.to_string_lossy();
+        let home_str = home.as_deref().and_then(|p| p.to_str());
+        Some(user_friendly_path(&path_str, home_str).to_string())
+    }
 }
 
 #[cfg(feature = "local_fs")]
@@ -881,6 +974,10 @@ pub enum RightPanelAction {
     ResolvePendingDrawerCancel,
     #[cfg(feature = "local_fs")]
     CompletePendingDrawerAction,
+    #[cfg(feature = "local_fs")]
+    ConfirmPendingShellClose,
+    #[cfg(feature = "local_fs")]
+    CancelPendingShellClose,
 }
 
 #[derive(Clone, Debug)]
@@ -937,11 +1034,17 @@ pub struct RightPanelView {
     next_webview_id: u64,
     drawer_webs: HashMap<EntityId, DrawerWebState>,
     #[cfg(feature = "local_fs")]
+    drawer_shells: HashMap<EntityId, DrawerShellState>,
+    #[cfg(feature = "local_fs")]
     pending_save_button: ViewHandle<ActionButton>,
     #[cfg(feature = "local_fs")]
     pending_discard_button: ViewHandle<ActionButton>,
     #[cfg(feature = "local_fs")]
     pending_cancel_button: ViewHandle<ActionButton>,
+    #[cfg(feature = "local_fs")]
+    shell_close_confirm_button: ViewHandle<ActionButton>,
+    #[cfg(feature = "local_fs")]
+    shell_close_cancel_button: ViewHandle<ActionButton>,
     is_agent_management_view_open: bool,
     panel_position: super::PanelPosition,
 }
@@ -1048,6 +1151,24 @@ impl RightPanelView {
                 })
         });
 
+        #[cfg(feature = "local_fs")]
+        let shell_close_confirm_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Close shell", DangerSecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RightPanelAction::ConfirmPendingShellClose)
+                })
+        });
+
+        #[cfg(feature = "local_fs")]
+        let shell_close_cancel_button = ctx.add_typed_action_view(|_| {
+            ActionButton::new("Cancel", SecondaryTheme)
+                .with_size(ButtonSize::Small)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(RightPanelAction::CancelPendingShellClose)
+                })
+        });
+
         let window_id = ctx.window_id();
         if ctx.supports_embedded_webview(window_id) {
             let (tx, rx) = futures::channel::mpsc::unbounded::<()>();
@@ -1121,11 +1242,17 @@ impl RightPanelView {
             next_webview_id: 1,
             drawer_webs: HashMap::new(),
             #[cfg(feature = "local_fs")]
+            drawer_shells: HashMap::new(),
+            #[cfg(feature = "local_fs")]
             pending_save_button,
             #[cfg(feature = "local_fs")]
             pending_discard_button,
             #[cfg(feature = "local_fs")]
             pending_cancel_button,
+            #[cfg(feature = "local_fs")]
+            shell_close_confirm_button,
+            #[cfg(feature = "local_fs")]
+            shell_close_cancel_button,
             is_agent_management_view_open: false,
             panel_position: super::PanelPosition::Right,
         }
@@ -1186,6 +1313,18 @@ impl RightPanelView {
             return false;
         }
 
+        #[cfg(feature = "local_fs")]
+        if self.active_panel_mode(ctx) == RightPanelMode::Shell
+            && let Some(shell) = self.drawer_shells.get_mut(&pane_group_id)
+        {
+            if shell.running_command(ctx).is_some() {
+                shell.pending_close = Some(PendingShellCloseAction::SwitchToWebUrl(url));
+                ctx.notify();
+                return false;
+            }
+            self.destroy_drawer_shell(pane_group_id, ctx);
+        }
+
         self.load_url_in_drawer_now(pane_group_id, url, ctx);
         true
     }
@@ -1234,7 +1373,7 @@ impl RightPanelView {
             },
             #[cfg(not(feature = "local_fs"))]
             RightPanelMode::FileViewer => None,
-            RightPanelMode::CodeReview => None,
+            RightPanelMode::CodeReview | RightPanelMode::Shell => None,
         }
     }
 
@@ -1259,7 +1398,7 @@ impl RightPanelView {
             },
             #[cfg(not(feature = "local_fs"))]
             RightPanelMode::FileViewer => return None,
-            RightPanelMode::CodeReview => return None,
+            RightPanelMode::CodeReview | RightPanelMode::Shell => return None,
         };
         let live_url = app.webview_state(self.window_id, webview_id).url;
         if live_url.is_empty() {
@@ -1273,6 +1412,160 @@ impl RightPanelView {
     fn active_drawer_file(&self) -> Option<&DrawerFileState> {
         let pane_group_id = self.active_pane_group.as_ref()?.id();
         self.drawer_files.get(&pane_group_id)
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn active_drawer_shell(&self) -> Option<&DrawerShellState> {
+        let pane_group_id = self.active_pane_group.as_ref()?.id();
+        self.drawer_shells.get(&pane_group_id)
+    }
+
+    /// Spawns a fresh interactive shell in the right drawer for `pane_group`.
+    /// Returns `false` if deferred behind an unsaved-changes confirmation prompt
+    /// for an active file drawer.
+    #[cfg(feature = "local_fs")]
+    pub fn open_shell_in_drawer(
+        &mut self,
+        pane_group: &ViewHandle<PaneGroup>,
+        cwd: Option<PathBuf>,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let pane_group_id = pane_group.id();
+        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
+            && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+            && state.has_unsaved_changes(ctx)
+        {
+            state.pending_action = Some(PendingDrawerAction::SwitchToShell { cwd });
+            ctx.notify();
+            return false;
+        }
+
+        self.spawn_drawer_shell_now(pane_group, cwd, ctx);
+        true
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn spawn_drawer_shell_now(
+        &mut self,
+        pane_group: &ViewHandle<PaneGroup>,
+        cwd: Option<PathBuf>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let pane_group_id = pane_group.id();
+        self.clear_drawer_file(pane_group_id, ctx);
+        self.destroy_drawer_web(pane_group_id, ctx);
+        self.destroy_drawer_shell(pane_group_id, ctx);
+
+        let drawer_width = self
+            .resizable_state_handle
+            .lock()
+            .map(|state| state.size())
+            .unwrap_or(600.)
+            .max(MIN_SIDEBAR_WIDTH);
+        let window_height = ctx
+            .window_bounds(&self.window_id)
+            .map(|bounds| bounds.height())
+            .unwrap_or(720.)
+            .max(240.);
+        let initial_size = vec2f(drawer_width, window_height);
+
+        let (terminal_view, terminal_manager) = pane_group.update(ctx, |pg, pg_ctx| {
+            pg.create_drawer_shell_session(cwd.clone(), initial_size, pg_ctx)
+        });
+
+        let shell_terminal_id = terminal_view.id();
+        ctx.subscribe_to_view(&terminal_view, move |me, _, event, ctx| {
+            if matches!(event, TerminalEvent::Exited) {
+                let matches_current = me
+                    .drawer_shells
+                    .get(&pane_group_id)
+                    .is_some_and(|shell| shell.terminal_view.id() == shell_terminal_id);
+                if matches_current {
+                    me.destroy_drawer_shell(pane_group_id, ctx);
+                    if me
+                        .active_pane_group
+                        .as_ref()
+                        .is_some_and(|pg| pg.id() == pane_group_id)
+                        && me.active_panel_mode(ctx) == RightPanelMode::Shell
+                    {
+                        ctx.emit(RightPanelEvent::ClosePanel);
+                    }
+                }
+            }
+        });
+
+        terminal_view.update(ctx, |view, ctx| {
+            view.focus_for_drawer(ctx);
+        });
+
+        self.drawer_shells.insert(
+            pane_group_id,
+            DrawerShellState {
+                _terminal_manager: terminal_manager,
+                terminal_view,
+                initial_cwd: cwd,
+                pending_close: None,
+            },
+        );
+        ctx.notify();
+    }
+
+    #[cfg(feature = "local_fs")]
+    pub fn destroy_drawer_shell(&mut self, pane_group_id: EntityId, ctx: &mut ViewContext<Self>) {
+        if self.drawer_shells.remove(&pane_group_id).is_some() {
+            ctx.notify();
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn confirm_pending_shell_close(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {
+            return;
+        };
+        let pending = self
+            .drawer_shells
+            .get_mut(&pane_group_id)
+            .and_then(|state| state.pending_close.take());
+        let Some(pending) = pending else {
+            return;
+        };
+
+        self.destroy_drawer_shell(pane_group_id, ctx);
+        match pending {
+            PendingShellCloseAction::CloseDrawer => {
+                ctx.emit(RightPanelEvent::ClosePanel);
+            }
+            PendingShellCloseAction::SwitchToCodeReview {
+                repo_path,
+                diff_state_model,
+            } => {
+                self.open_code_review(repo_path, diff_state_model, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::CodeReview));
+            }
+            PendingShellCloseAction::SwitchToFile(request) => {
+                self.replace_drawer_file_now(pane_group_id, request, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::FileViewer));
+            }
+            PendingShellCloseAction::SwitchToWebUrl(url) => {
+                self.load_url_in_drawer_now(pane_group_id, url, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::WebBrowser));
+            }
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn cancel_pending_shell_close(&mut self, ctx: &mut ViewContext<Self>) {
+        let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {
+            return;
+        };
+        if let Some(state) = self.drawer_shells.get_mut(&pane_group_id) {
+            state.pending_close = None;
+            let terminal_view = state.terminal_view.clone();
+            terminal_view.update(ctx, |view, ctx| {
+                view.focus_for_drawer(ctx);
+            });
+            ctx.notify();
+        }
     }
 
     #[cfg(feature = "local_fs")]
@@ -1847,7 +2140,18 @@ impl RightPanelView {
         pane_group_id: EntityId,
         request: DrawerFileRequest,
         ctx: &mut ViewContext<Self>,
-    ) {
+    ) -> bool {
+        if self.active_panel_mode(ctx) == RightPanelMode::Shell
+            && let Some(shell) = self.drawer_shells.get_mut(&pane_group_id)
+        {
+            if shell.running_command(ctx).is_some() {
+                shell.pending_close = Some(PendingShellCloseAction::SwitchToFile(request));
+                ctx.notify();
+                return false;
+            }
+            self.destroy_drawer_shell(pane_group_id, ctx);
+        }
+
         if let Some(existing) = self.drawer_files.get_mut(&pane_group_id) {
             if existing.location == request.location {
                 let same_kind = matches!(
@@ -1932,37 +2236,55 @@ impl RightPanelView {
                     let content_ref = &self.drawer_files[&pane_group_id].content;
                     Self::focus_drawer_content(content_ref, ctx);
                     ctx.notify();
-                    return;
+                    return true;
                 }
             }
 
             if existing.has_unsaved_changes(ctx) {
                 existing.pending_action = Some(PendingDrawerAction::SwitchToFile(request));
                 ctx.notify();
-                return;
+                return true;
             }
         }
 
         self.replace_drawer_file_now(pane_group_id, request, ctx);
+        true
     }
 
-    /// Requests closing the right panel, prompting first if a drawer file has unsaved changes.
+    /// Requests closing the right panel, prompting first if a drawer file has unsaved changes
+    /// or a drawer shell has a running command.
     pub fn request_close_panel(&mut self, ctx: &mut ViewContext<Self>) {
         #[cfg(feature = "local_fs")]
-        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
-            && let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
-            && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
-            && state.has_unsaved_changes(ctx)
-        {
-            state.pending_action = Some(PendingDrawerAction::CloseDrawer);
-            ctx.notify();
-            return;
+        match self.active_panel_mode(ctx) {
+            RightPanelMode::FileViewer => {
+                if let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+                    && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+                    && state.has_unsaved_changes(ctx)
+                {
+                    state.pending_action = Some(PendingDrawerAction::CloseDrawer);
+                    ctx.notify();
+                    return;
+                }
+            }
+            RightPanelMode::Shell => {
+                if let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+                    && let Some(shell) = self.drawer_shells.get_mut(&pane_group_id)
+                {
+                    if shell.running_command(ctx).is_some() {
+                        shell.pending_close = Some(PendingShellCloseAction::CloseDrawer);
+                        ctx.notify();
+                        return;
+                    }
+                    self.destroy_drawer_shell(pane_group_id, ctx);
+                }
+            }
+            RightPanelMode::CodeReview | RightPanelMode::WebBrowser => {}
         }
         ctx.emit(RightPanelEvent::ClosePanel);
     }
 
     /// Attempts to switch the drawer to Code Review mode. Returns `false` if deferred
-    /// behind an unsaved-changes confirmation prompt for the active file drawer.
+    /// behind an unsaved-changes or running-shell confirmation prompt.
     #[cfg(feature = "local_fs")]
     pub fn request_open_code_review(
         &mut self,
@@ -1983,15 +2305,31 @@ impl RightPanelView {
             return false;
         }
 
+        if self.active_panel_mode(ctx) == RightPanelMode::Shell
+            && let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
+            && let Some(shell) = self.drawer_shells.get_mut(&pane_group_id)
+        {
+            if shell.running_command(ctx).is_some() {
+                shell.pending_close = Some(PendingShellCloseAction::SwitchToCodeReview {
+                    repo_path,
+                    diff_state_model,
+                });
+                ctx.notify();
+                return false;
+            }
+            self.destroy_drawer_shell(pane_group_id, ctx);
+        }
+
         self.open_code_review(repo_path, diff_state_model, ctx);
         true
     }
 
     #[cfg(feature = "local_fs")]
     fn execute_pending_drawer_action(&mut self, ctx: &mut ViewContext<Self>) {
-        let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {
+        let Some(pane_group) = self.active_pane_group.clone() else {
             return;
         };
+        let pane_group_id = pane_group.id();
         let pending = self
             .drawer_files
             .get_mut(&pane_group_id)
@@ -2021,17 +2359,32 @@ impl RightPanelView {
                 self.load_url_in_drawer_now(pane_group_id, url, ctx);
                 ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::WebBrowser));
             }
+            PendingDrawerAction::SwitchToShell { cwd } => {
+                self.spawn_drawer_shell_now(&pane_group, cwd, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::Shell));
+            }
         }
     }
 
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
     pub fn focus_active_content(&self, ctx: &mut ViewContext<Self>) {
         #[cfg(feature = "local_fs")]
-        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer {
-            if let Some(state) = self.active_drawer_file() {
-                Self::focus_drawer_content(&state.content, ctx);
+        match self.active_panel_mode(ctx) {
+            RightPanelMode::FileViewer => {
+                if let Some(state) = self.active_drawer_file() {
+                    Self::focus_drawer_content(&state.content, ctx);
+                }
+                return;
             }
-            return;
+            RightPanelMode::Shell => {
+                if let Some(shell) = self.active_drawer_shell() {
+                    shell.terminal_view.update(ctx, |view, ctx| {
+                        view.focus_for_drawer(ctx);
+                    });
+                }
+                return;
+            }
+            RightPanelMode::CodeReview | RightPanelMode::WebBrowser => {}
         }
         self.focus_active_code_review_view(ctx);
     }
@@ -2436,6 +2789,9 @@ impl RightPanelView {
             }
             PendingDrawerAction::SwitchToWebUrl(_) => {
                 format!("Unsaved changes in {current_name}. Save before opening web page?")
+            }
+            PendingDrawerAction::SwitchToShell { .. } => {
+                format!("Unsaved changes in {current_name}. Save before opening shell?")
             }
         };
 
@@ -2946,6 +3302,170 @@ impl RightPanelView {
             .finish()
     }
 
+    #[cfg(feature = "local_fs")]
+    fn render_shell_header(
+        &self,
+        shell: &DrawerShellState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let text_color = theme.foreground();
+        let sub_text_color = theme.sub_text_color(bg);
+
+        let mut left_section = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Max)
+            .with_child(
+                Container::new(
+                    ConstrainedBox::new(Icon::Terminal.to_warpui_icon(sub_text_color).finish())
+                        .with_width(14.)
+                        .with_height(14.)
+                        .finish(),
+                )
+                .with_margin_right(8.)
+                .finish(),
+            )
+            .with_child(
+                Text::new_inline(
+                    "Shell".to_string(),
+                    appearance.ui_font_family(),
+                    appearance.ui_font_size(),
+                )
+                .with_color(text_color.into())
+                .with_style(Properties::default().weight(Weight::Semibold))
+                .finish(),
+            );
+
+        if let Some(cwd) = shell.display_cwd(app) {
+            left_section.add_child(
+                Shrinkable::new(
+                    1.0,
+                    Container::new(
+                        Clipped::new(
+                            Text::new_inline(
+                                cwd,
+                                appearance.ui_font_family(),
+                                (appearance.ui_font_size() - 1.).max(11.),
+                            )
+                            .with_color(sub_text_color.into())
+                            .finish(),
+                        )
+                        .finish(),
+                    )
+                    .with_margin_left(8.)
+                    .finish(),
+                )
+                .finish(),
+            );
+        }
+
+        let mut right_section = Vec::new();
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
+        }
+        right_section.push(self.render_maximize_pane_button());
+        right_section.push(self.close_button(appearance, app));
+
+        Container::new(
+            ConstrainedBox::new(
+                Flex::row()
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Clipped::new(Shrinkable::new(1.0, left_section.finish()).finish()).finish(),
+                    )
+                    .with_children(right_section)
+                    .finish(),
+            )
+            .with_height(PANE_HEADER_HEIGHT)
+            .finish(),
+        )
+        .with_border(Border::bottom(1.0).with_border_fill(theme.outline()))
+        .with_padding_left(CONTENT_LEFT_MARGIN)
+        .with_padding_right(CONTENT_RIGHT_MARGIN)
+        .finish()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_shell_close_confirmation_modal(
+        &self,
+        shell: &DrawerShellState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let running_command = shell.running_command(app);
+        let message = format_shell_close_confirmation_message(running_command.as_deref());
+
+        let dialog = Dialog::new(
+            "Close shell?".into(),
+            Some(message),
+            UiComponentStyles {
+                width: Some(360.),
+                padding: Some(Coords::uniform(20.)),
+                ..dialog_styles(appearance)
+            },
+        )
+        .with_bottom_row_child(ChildView::new(&self.shell_close_cancel_button).finish())
+        .with_bottom_row_child(ChildView::new(&self.shell_close_confirm_button).finish())
+        .build()
+        .finish();
+
+        let dialog_container = EventHandler::new(dialog)
+            .on_left_mouse_down(|_, _, _| DispatchEventResult::StopPropagation)
+            .finish();
+
+        let mut stack = Stack::new();
+        stack.add_positioned_child(
+            dialog_container,
+            OffsetPositioning::offset_from_parent(
+                vec2f(0., 0.),
+                ParentOffsetBounds::Unbounded,
+                ParentAnchor::Center,
+                ChildAnchor::Center,
+            ),
+        );
+
+        let backdrop = Container::new(Align::new(stack.finish()).finish())
+            .with_background_color(ThemeFill::blur().into())
+            .finish();
+
+        EventHandler::new(backdrop)
+            .on_left_mouse_down(|ctx, _, _| {
+                ctx.dispatch_typed_action(RightPanelAction::CancelPendingShellClose);
+                DispatchEventResult::StopPropagation
+            })
+            .finish()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_shell_content(&self, appearance: &Appearance, app: &AppContext) -> Box<dyn Element> {
+        let Some(shell) = self.active_drawer_shell() else {
+            let close_button = self.close_button(appearance, app);
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button, app))
+                .with_child(Shrinkable::new(1.0, Empty::new().finish()).finish())
+                .finish();
+        };
+
+        let header = self.render_shell_header(shell, appearance, app);
+        let body = ChildView::new(&shell.terminal_view).finish();
+        let column = Flex::column()
+            .with_child(header)
+            .with_child(Shrinkable::new(1.0, body).finish())
+            .finish();
+
+        if shell.pending_close.is_some() {
+            Stack::new()
+                .with_child(column)
+                .with_child(self.render_shell_close_confirmation_modal(shell, appearance, app))
+                .finish()
+        } else {
+            column
+        }
+    }
+
     fn render_panel_content(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
 
@@ -2955,6 +3475,10 @@ impl RightPanelView {
             #[cfg(not(feature = "local_fs"))]
             RightPanelMode::FileViewer => {}
             RightPanelMode::WebBrowser => return self.render_web_browser_content(appearance, app),
+            #[cfg(feature = "local_fs")]
+            RightPanelMode::Shell => return self.render_shell_content(appearance, app),
+            #[cfg(not(feature = "local_fs"))]
+            RightPanelMode::Shell => {}
             RightPanelMode::CodeReview => {}
         }
 
@@ -4309,6 +4833,12 @@ impl TypedActionView for RightPanelView {
             }
             RightPanelAction::CompletePendingDrawerAction => {
                 self.execute_pending_drawer_action(ctx);
+            }
+            RightPanelAction::ConfirmPendingShellClose => {
+                self.confirm_pending_shell_close(ctx);
+            }
+            RightPanelAction::CancelPendingShellClose => {
+                self.cancel_pending_shell_close(ctx);
             }
             RightPanelAction::OpenRepository => {
                 if let Some(active_pane_group) = &self.active_pane_group {

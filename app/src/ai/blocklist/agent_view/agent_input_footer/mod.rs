@@ -115,10 +115,10 @@ use crate::view_components::ToastLink;
 use crate::view_components::action_button::{
     ActionButton, ActionButtonTheme, AdjoinedSide, ButtonSize, KeystrokeSource, TooltipAlignment,
 };
-use crate::workspace::ToastStack;
-#[cfg(not(target_family = "wasm"))]
-use crate::workspace::WorkspaceAction;
-use crate::workspace::view::TOGGLE_PROJECT_EXPLORER_BINDING_NAME;
+use crate::workspace::view::{
+    TOGGLE_DRAWER_SHELL_BINDING_NAME, TOGGLE_PROJECT_EXPLORER_BINDING_NAME,
+};
+use crate::workspace::{ToastStack, WorkspaceAction};
 use crate::workspaces::user_workspaces::{UserWorkspaces, UserWorkspacesEvent};
 use crate::workspaces::workspace::ChargeUnit;
 
@@ -229,6 +229,7 @@ pub struct AgentInputFooter {
 
     // CLI agent-specific buttons (rendered when a CLI agent session is active).
     rich_input_button: ViewHandle<ActionButton>,
+    drawer_shell_button: ViewHandle<ActionButton>,
     settings_button: ViewHandle<ActionButton>,
     install_plugin_button: ViewHandle<ActionButton>,
     plugin_instructions_button: ViewHandle<ActionButton>,
@@ -501,6 +502,21 @@ impl AgentInputFooter {
                 .with_compact_keybinding(true)
                 .on_click(|ctx| {
                     ctx.dispatch_typed_action(AgentInputFooterAction::ToggleRichInput);
+                })
+        });
+        let drawer_shell_button = ctx.add_typed_action_view(|ctx| {
+            ActionButton::new("Shell", AgentInputButtonTheme)
+                .with_icon(Icon::Terminal)
+                .with_tooltip("Open shell in drawer")
+                .with_size(cli_button_size)
+                .with_tooltip_alignment(TooltipAlignment::Left)
+                .with_keybinding(
+                    KeystrokeSource::Binding(TOGGLE_DRAWER_SHELL_BINDING_NAME),
+                    ctx,
+                )
+                .with_compact_keybinding(true)
+                .on_click(|ctx| {
+                    ctx.dispatch_typed_action(WorkspaceAction::ToggleDrawerShell);
                 })
         });
         let settings_button = ctx.add_typed_action_view(|_ctx| {
@@ -971,6 +987,7 @@ impl AgentInputFooter {
             file_button,
             file_explorer_button,
             rich_input_button,
+            drawer_shell_button,
             settings_button,
             start_remote_control_button,
             stop_remote_control_button,
@@ -1601,6 +1618,9 @@ impl AgentInputFooter {
             AgentToolbarItemKind::RichInput => FeatureFlag::CLIAgentRichInput
                 .is_enabled()
                 .then(|| ChildView::new(&self.rich_input_button).finish()),
+            AgentToolbarItemKind::DrawerShell => item
+                .is_available(app)
+                .then(|| ChildView::new(&self.drawer_shell_button).finish()),
             AgentToolbarItemKind::FileAttach => Some(ChildView::new(&self.file_button).finish()),
             AgentToolbarItemKind::VoiceInput => {
                 #[cfg(feature = "voice_input")]
@@ -2466,7 +2486,9 @@ impl AgentInputFooter {
                 .is_available(app)
                 .then(|| ChildView::new(&self.file_explorer_button).finish()),
             // Handled by the available_in() guard above; included for exhaustiveness.
-            AgentToolbarItemKind::RichInput | AgentToolbarItemKind::Settings => None,
+            AgentToolbarItemKind::RichInput
+            | AgentToolbarItemKind::DrawerShell
+            | AgentToolbarItemKind::Settings => None,
         }
     }
 

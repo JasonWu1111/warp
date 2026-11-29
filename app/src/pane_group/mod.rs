@@ -6132,6 +6132,42 @@ impl PaneGroup {
     }
 
     // Instantiate the terminal view with the given parameters. Note that the active
+    /// Spawns a standalone interactive shell session for the right-panel drawer
+    /// using the pane group's shared terminal resources and optional working directory.
+    #[cfg(feature = "local_fs")]
+    pub fn create_drawer_shell_session(
+        &self,
+        startup_directory: Option<PathBuf>,
+        initial_size: Vector2F,
+        ctx: &mut ViewContext<Self>,
+    ) -> (
+        ViewHandle<TerminalView>,
+        ModelHandle<Box<dyn TerminalManager>>,
+    ) {
+        let uuid = Uuid::new_v4();
+        let resources = TerminalViewResources {
+            tips_completed: self.tips_completed.clone(),
+            server_api: self.server_api.clone(),
+            model_event_sender: self.model_event_sender.clone(),
+        };
+        Self::create_session(
+            startup_directory.filter(|p| p.exists()),
+            HashMap::new(),
+            uuid.as_bytes(),
+            IsSharedSessionCreator::No,
+            resources,
+            None,
+            None,
+            self.user_default_shell_unsupported_banner_model_handle
+                .clone(),
+            initial_size,
+            self.model_event_sender.clone(),
+            None,
+            None,
+            ctx,
+        )
+    }
+
     // session path here needs to be a valid os path otherwise the app will crash.
     // Environment variables are merged into the default environment for the terminal process,
     // and do not completely replace it.

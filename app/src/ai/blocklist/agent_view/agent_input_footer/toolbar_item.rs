@@ -61,6 +61,7 @@ pub enum AgentToolbarItemKind {
 
     // CLI agent only
     RichInput,
+    DrawerShell,
 
     // Both
     FileExplorer,
@@ -94,7 +95,9 @@ impl AgentToolbarItemKind {
             | Self::UsageSummary
             | Self::FastForwardToggle
             | Self::HandoffToCloud => ToolbarAvailability::AgentViewOnly,
-            Self::RichInput | Self::Settings => ToolbarAvailability::CLIAgentOnly,
+            Self::RichInput | Self::DrawerShell | Self::Settings => {
+                ToolbarAvailability::CLIAgentOnly
+            }
         }
     }
 
@@ -107,7 +110,9 @@ impl AgentToolbarItemKind {
         is_cloud_mode: bool,
     ) -> bool {
         match self {
-            Self::Settings | Self::ShareSession | Self::FileExplorer => !status.is_viewer(),
+            Self::Settings | Self::ShareSession | Self::FileExplorer | Self::DrawerShell => {
+                !status.is_viewer()
+            }
             Self::FileAttach => !status.is_viewer() || is_cloud_mode,
             Self::FastForwardToggle => !status.is_viewer() || status.is_executor(),
             // Handoff is host-initiated; viewers cannot hand off another user's conversation.
@@ -133,6 +138,7 @@ impl AgentToolbarItemKind {
             Self::UsageSummary => "Conversation Usage",
             Self::FileExplorer => "File Explorer",
             Self::RichInput => "Rich Input",
+            Self::DrawerShell => "Shell",
             Self::ShareSession => "/remote-control",
             Self::Settings => "Settings",
             Self::FastForwardToggle => "Fast Forward",
@@ -151,6 +157,7 @@ impl AgentToolbarItemKind {
             Self::UsageSummary => Some(Icon::PieChart),
             Self::FileExplorer => Some(Icon::FileCopy),
             Self::RichInput => Some(Icon::TextInput),
+            Self::DrawerShell => Some(Icon::Terminal),
             Self::ShareSession => Some(Icon::Phone01),
             Self::Settings => Some(Icon::Settings),
             Self::FastForwardToggle => Some(Icon::FastForward),
@@ -177,6 +184,7 @@ impl AgentToolbarItemKind {
             | Self::ShareSession
             | Self::FileExplorer
             | Self::RichInput
+            | Self::DrawerShell
             | Self::Settings => false,
         }
     }
@@ -200,6 +208,7 @@ impl AgentToolbarItemKind {
             Self::FileExplorer => {
                 cfg!(feature = "local_fs") && *CodeSettings::as_ref(app).show_project_explorer
             }
+            Self::DrawerShell => cfg!(feature = "local_fs"),
             Self::VoiceInput => !ChannelState::is_local_only(),
             _ => true,
         }
@@ -306,6 +315,9 @@ impl AgentToolbarItemKind {
         if FeatureFlag::CLIAgentRichInput.is_enabled() {
             items.push(Self::RichInput);
         }
+        if cfg!(feature = "local_fs") {
+            items.push(Self::DrawerShell);
+        }
         items
     }
 
@@ -327,6 +339,7 @@ impl AgentToolbarItemKind {
         items.extend([
             Self::FileExplorer,
             Self::RichInput,
+            Self::DrawerShell,
             Self::FileAttach,
             Self::VoiceInput,
             Self::Settings,

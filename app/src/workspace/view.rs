@@ -695,6 +695,7 @@ pub(crate) const TOGGLE_NOTIFICATION_MAILBOX_BINDING_NAME: &str =
 pub(crate) const TOGGLE_PROJECT_EXPLORER_BINDING_NAME: &str = "workspace:toggle_project_explorer";
 pub(crate) const TOGGLE_WARP_DRIVE_BINDING_NAME: &str = "workspace:toggle_warp_drive";
 pub(crate) const TOGGLE_RIGHT_PANEL_BINDING_NAME: &str = "workspace:toggle_right_panel";
+pub(crate) const TOGGLE_DRAWER_SHELL_BINDING_NAME: &str = "workspace:toggle_drawer_shell";
 pub(crate) const TOGGLE_VERTICAL_TABS_PANEL_BINDING_NAME: &str =
     "workspace:toggle_vertical_tabs_panel";
 pub(crate) const OPEN_GLOBAL_SEARCH_BINDING_NAME: &str = "workspace:open_global_search";
@@ -9994,19 +9995,21 @@ impl Workspace {
     ) {
         let pane_group = self.active_tab_pane_group().clone();
         let pane_group_id = pane_group.id();
-        let is_maximized = pane_group.update(ctx, |pg, _| {
-            pg.right_panel_open = true;
-            pg.right_panel_mode = RightPanelMode::FileViewer;
-            pg.is_right_panel_maximized
-        });
+        let is_maximized = pane_group.as_ref(ctx).is_right_panel_maximized;
 
         self.ensure_right_panel_default_width(&pane_group, ctx);
 
-        self.right_panel_view.update(ctx, |rp, ctx| {
+        let opened = self.right_panel_view.update(ctx, |rp, ctx| {
             rp.set_maximized(is_maximized, ctx);
-            rp.open_file_in_drawer(pane_group_id, request, ctx);
+            rp.open_file_in_drawer(pane_group_id, request, ctx)
         });
-        self.sync_right_file_drawer_flag(&pane_group, ctx);
+        if opened {
+            pane_group.update(ctx, |pg, _| {
+                pg.right_panel_open = true;
+                pg.right_panel_mode = RightPanelMode::FileViewer;
+            });
+            self.sync_right_file_drawer_flag(&pane_group, ctx);
+        }
         ctx.notify();
     }
 
@@ -10157,6 +10160,8 @@ impl Workspace {
                 #[cfg(feature = "local_fs")]
                 view.clear_drawer_file(pane_group_id, ctx);
                 view.destroy_drawer_web(pane_group_id, ctx);
+                #[cfg(feature = "local_fs")]
+                view.destroy_drawer_shell(pane_group_id, ctx);
             }
         });
 
@@ -10238,7 +10243,12 @@ impl Workspace {
         });
 
         #[cfg(feature = "local_fs")]
-        if is_open && current_mode == RightPanelMode::FileViewer {
+        if is_open
+            && matches!(
+                current_mode,
+                RightPanelMode::FileViewer | RightPanelMode::Shell
+            )
+        {
             if let Some(context) = context.as_ref() {
                 let switched = self.right_panel_view.update(ctx, |rp, ctx| {
                     rp.request_open_code_review(
@@ -10256,10 +10266,11 @@ impl Workspace {
                 }
                 return;
             }
-            if self
-                .right_panel_view
-                .as_ref(ctx)
-                .has_unsaved_drawer_changes(pane_group_handle.id(), ctx)
+            if current_mode == RightPanelMode::Shell
+                || self
+                    .right_panel_view
+                    .as_ref(ctx)
+                    .has_unsaved_drawer_changes(pane_group_handle.id(), ctx)
             {
                 self.right_panel_view.update(ctx, |rp, ctx| {
                     rp.request_close_panel(ctx);
@@ -10346,6 +10357,59 @@ impl Workspace {
         _pane_group_handle: &ViewHandle<PaneGroup>,
         _entrypoint: CodeReviewPaneEntrypoint,
         _cli_agent: Option<crate::terminal::CLIAgent>,
+        _ctx: &mut ViewContext<Self>,
+    ) {
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn toggle_drawer_shell(
+        &mut self,
+        pane_group_handle: &ViewHandle<PaneGroup>,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let (is_open, current_mode, is_maximized) = pane_group_handle.read(ctx, |pg, _| {
+            (
+                pg.right_panel_open,
+                pg.right_panel_mode,
+                pg.is_right_panel_maximized,
+            )
+        });
+
+        if is_open && current_mode == RightPanelMode::Shell {
+            self.right_panel_view.update(ctx, |rp, ctx| {
+                rp.request_close_panel(ctx);
+            });
+            return;
+        }
+
+        let cwd = pane_group_handle
+            .read(ctx, |pg, ctx| {
+                pg.active_session_view(ctx)
+                    .and_then(|view| view.as_ref(ctx).pwd())
+                    .map(PathBuf::from)
+            })
+            .or_else(dirs::home_dir);
+
+        self.ensure_right_panel_default_width(pane_group_handle, ctx);
+
+        let opened = self.right_panel_view.update(ctx, |rp, ctx| {
+            rp.set_maximized(is_maximized, ctx);
+            rp.open_shell_in_drawer(pane_group_handle, cwd, ctx)
+        });
+        if opened {
+            pane_group_handle.update(ctx, |pg, _| {
+                pg.right_panel_open = true;
+                pg.right_panel_mode = RightPanelMode::Shell;
+            });
+            self.sync_right_file_drawer_flag(pane_group_handle, ctx);
+        }
+        ctx.notify();
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    fn toggle_drawer_shell(
+        &mut self,
+        _pane_group_handle: &ViewHandle<PaneGroup>,
         _ctx: &mut ViewContext<Self>,
     ) {
     }
@@ -12917,6 +12981,8 @@ impl Workspace {
                     #[cfg(feature = "local_fs")]
                     rp.clear_drawer_file(closed_id, ctx);
                     rp.destroy_drawer_web(closed_id, ctx);
+                    #[cfg(feature = "local_fs")]
+                    rp.destroy_drawer_shell(closed_id, ctx);
                 });
             }
             if closed_tab_id.is_some() && closed_tab_id == self.feature_intro_tab_pane_group_id {
@@ -25537,6 +25603,10 @@ impl TypedActionView for Workspace {
             ToggleRightPanel => {
                 let pane_group_handle = self.active_tab_pane_group().clone();
                 self.toggle_right_panel(&pane_group_handle, ctx);
+            }
+            ToggleDrawerShell => {
+                let pane_group_handle = self.active_tab_pane_group().clone();
+                self.toggle_drawer_shell(&pane_group_handle, ctx);
             }
             #[cfg(feature = "local_fs")]
             OpenCodeReviewPanel(locator) => {
