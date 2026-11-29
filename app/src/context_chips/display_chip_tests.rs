@@ -1,5 +1,6 @@
 use super::{
-    CreateGitBranch, GitBranch, GitBranchTrackingStatus, GitLineChanges, truncate_from_beginning,
+    CreateGitBranch, GitBranch, GitBranchTrackingStatus, GitLineChanges, git_branch_copy_text,
+    truncate_from_beginning, working_directory_copy_text,
 };
 use crate::context_chips::display_chip::PromptChipShellCommand;
 use crate::context_chips::display_menu::GenericMenuItem;
@@ -512,4 +513,64 @@ fn test_truncate_from_beginning_preserves_char_boundaries() {
             result.chars().count() <= max_len || result.chars().count() == text.chars().count()
         );
     }
+}
+
+#[test]
+fn test_working_directory_copy_text_expands_tilde_with_home_dir() {
+    assert_eq!(
+        working_directory_copy_text("~", Some("/Users/alice")),
+        "/Users/alice"
+    );
+    assert_eq!(
+        working_directory_copy_text("~/Projects/warp", Some("/Users/alice")),
+        "/Users/alice/Projects/warp"
+    );
+    assert_eq!(
+        working_directory_copy_text("~/Projects/warp", Some("/Users/alice/")),
+        "/Users/alice/Projects/warp"
+    );
+    assert_eq!(
+        working_directory_copy_text("~\\repo", Some("C:\\Users\\alice\\")),
+        "C:\\Users\\alice\\repo"
+    );
+}
+
+#[test]
+fn test_working_directory_copy_text_preserves_absolute_and_unknown_home_paths() {
+    assert_eq!(
+        working_directory_copy_text("/var/log/app", Some("/Users/alice")),
+        "/var/log/app"
+    );
+    assert_eq!(
+        working_directory_copy_text("~/Projects/warp", None),
+        "~/Projects/warp"
+    );
+    assert_eq!(
+        working_directory_copy_text("~other/repo", Some("/Users/alice")),
+        "~other/repo"
+    );
+}
+
+#[test]
+fn test_git_branch_copy_text_extracts_clean_branch_name() {
+    assert_eq!(git_branch_copy_text("my-warp-lite", None), "my-warp-lite");
+    assert_eq!(
+        git_branch_copy_text("my-warp-lite • ↑2 ↓1", None),
+        "my-warp-lite"
+    );
+    assert_eq!(
+        git_branch_copy_text("feature • test • ↑1", None),
+        "feature • test"
+    );
+
+    let status = GitBranchTrackingStatus::new(
+        "release/v1".to_string(),
+        Some("origin/release/v1".to_string()),
+        3,
+        0,
+    );
+    assert_eq!(
+        git_branch_copy_text("release/v1 • ↑3", Some(&status)),
+        "release/v1"
+    );
 }

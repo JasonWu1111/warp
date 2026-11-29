@@ -7,6 +7,7 @@ use pathfinder_geometry::vector::{Vector2F, vec2f};
 use warp_core::features::FeatureFlag;
 use warp_core::ui::theme::Fill;
 use warp_core::ui::theme::color::internal_colors;
+use warpui::clipboard::ClipboardContent;
 use warpui::elements::{
     Border, ChildAnchor, ChildView, ConstrainedBox, Container, CornerRadius, CrossAxisAlignment,
     DEFAULT_UI_LINE_HEIGHT_RATIO, Empty, Flex, Hoverable, MouseStateHandle, OffsetPositioning,
@@ -57,7 +58,10 @@ use crate::ui_components::icons::Icon;
 use crate::util::bindings::keybinding_name_to_display_string;
 use crate::util::truncation::truncate_from_beginning;
 use crate::view_components::action_button::{ActionButtonTheme, NakedTheme};
-use crate::view_components::{FeaturePopup, NewFeaturePopupEvent, NewFeaturePopupLabel};
+use crate::view_components::{
+    DismissibleToast, FeaturePopup, NewFeaturePopupEvent, NewFeaturePopupLabel,
+};
+use crate::workspace::ToastStack;
 use crate::workspace::view::TOGGLE_RIGHT_PANEL_BINDING_NAME;
 
 /// Helper function to render git diff stats content (file icon or +- icons, file count, bullet, +/- counts)
@@ -340,6 +344,7 @@ pub enum DisplayChipAction {
     ToggleCodeReview,
     OpenBranchSelector,
     OpenGithubPullRequest(String),
+    CopyToClipboard,
 }
 
 pub struct DisplayChip {
@@ -1179,11 +1184,54 @@ impl DisplayChip {
     }
 
     /// Returns `true` when a CLI agent session is active for this chip's terminal,
-    /// meaning interactive behaviors (menus, hover, click) should be suppressed.
+    /// meaning shell-command menus (cd, git checkout) are suppressed in favor of
+    /// non-intrusive actions such as click-to-copy.
     fn is_cli_agent_session_active(&self, app: &AppContext) -> bool {
         CLIAgentSessionsModel::as_ref(app)
             .session(self.terminal_view_id)
             .is_some()
+    }
+
+    fn copy_text_and_label(&self) -> Option<(String, &'static str)> {
+        match &self.display_chip_kind {
+            DisplayChipKind::WorkingDirectory { .. } => {
+                let home_dir = self
+                    .session_context
+                    .as_ref()
+                    .and_then(|ctx| ctx.session.home_dir().map(str::to_owned))
+                    .or_else(|| {
+                        let is_remote = self.session_context.as_ref().is_some_and(|ctx| {
+                            !matches!(ctx.session.session_type(), SessionType::Local)
+                        });
+                        if is_remote {
+                            None
+                        } else {
+                            dirs::home_dir().and_then(|p| p.to_str().map(str::to_owned))
+                        }
+                    });
+                let text = working_directory_copy_text(&self.text, home_dir.as_deref());
+                (!text.is_empty()).then_some((text, "path"))
+            }
+            DisplayChipKind::GitBranch { .. } => {
+                let text = git_branch_copy_text(&self.text, None);
+                (!text.is_empty()).then_some((text, "branch"))
+            }
+            DisplayChipKind::GitBranchStatus {
+                tracking_status, ..
+            } => {
+                let text = git_branch_copy_text(&self.text, tracking_status.as_ref());
+                (!text.is_empty()).then_some((text, "branch"))
+            }
+            DisplayChipKind::GitDiffStats { .. }
+            | DisplayChipKind::Text
+            | DisplayChipKind::Ssh
+            | DisplayChipKind::Subshell
+            | DisplayChipKind::VirtualEnvironment
+            | DisplayChipKind::CondaEnvironment
+            | DisplayChipKind::NodeVersion { .. }
+            | DisplayChipKind::AgentPlanAndTodoList { .. }
+            | DisplayChipKind::GithubPullRequest => None,
+        }
     }
 
     fn close_node_version_popup(&mut self, ctx: &mut ViewContext<'_, DisplayChip>) {
@@ -1387,10 +1435,11 @@ impl DisplayChip {
 
         let is_interactive =
             !self.is_shared_session_viewer && !self.is_cli_agent_session_active(app);
+        let can_copy = !is_interactive && !self.text.trim().is_empty();
         let is_in_agent_view = self.is_in_agent_view;
         let chip_text = self.text.clone();
         let hover = Hoverable::new(self.mouse_state.clone(), move |state| {
-            let hovered = state.is_hovered() && is_interactive;
+            let hovered = state.is_hovered() && (is_interactive || can_copy);
             let mut config =
                 UdiChipConfig::new_with_icon(Icon::GitBranch, font_color, chip_text.clone())
                     .with_hovered(hovered);
@@ -1400,26 +1449,42 @@ impl DisplayChip {
             let chip_element = render_udi_chip(config, appearance);
 
             let mut stack = Stack::new().with_child(chip_element);
-            if state.is_hovered() && is_interactive && !menu_open {
-                let tool_tip = appearance
-                    .ui_builder()
-                    .tool_tip("Change git branch".to_string())
-                    .build()
-                    .finish();
-                stack.add_positioned_overlay_child(tool_tip, udi_tooltip_positioning());
+            if state.is_hovered() && !menu_open {
+                let tooltip_label = if is_interactive {
+                    Some("Change git branch")
+                } else if can_copy {
+                    Some("Copy branch name")
+                } else {
+                    None
+                };
+                if let Some(label) = tooltip_label {
+                    let tool_tip = appearance
+                        .ui_builder()
+                        .tool_tip(label.to_string())
+                        .build()
+                        .finish();
+                    stack.add_positioned_overlay_child(tool_tip, udi_tooltip_positioning());
+                }
             }
             stack.finish()
         });
 
-        let hover = if !is_interactive {
-            hover.finish()
-        } else {
+        let hover = if is_interactive {
             hover
                 .on_click(|ctx, _app, _position| {
                     ctx.dispatch_typed_action(DisplayChipAction::OpenBranchSelector);
                 })
                 .with_cursor(Cursor::PointingHand)
                 .finish()
+        } else if can_copy {
+            hover
+                .on_click(|ctx, _app, _position| {
+                    ctx.dispatch_typed_action(DisplayChipAction::CopyToClipboard);
+                })
+                .with_cursor(Cursor::PointingHand)
+                .finish()
+        } else {
+            hover.finish()
         };
 
         let mut stack = Stack::new().with_child(hover);
@@ -1517,9 +1582,18 @@ impl DisplayChip {
         let tracking_status = tracking_status
             .clone()
             .or_else(|| GitBranchTrackingStatus::from_display_text(&self.text));
-        let tooltip_text = tracking_status
-            .as_ref()
-            .map(GitBranchTrackingStatus::tooltip_text);
+        let can_copy = !is_interactive
+            && !git_branch_copy_text(&self.text, tracking_status.as_ref()).is_empty();
+        let tooltip_text = match (
+            tracking_status
+                .as_ref()
+                .map(GitBranchTrackingStatus::tooltip_text),
+            can_copy,
+        ) {
+            (Some(status_tip), true) => Some(format!("{status_tip} · Click to copy branch name")),
+            (None, true) => Some("Copy branch name".to_string()),
+            (status_tip, false) => status_tip,
+        };
 
         let hover = Hoverable::new(self.mouse_state.clone(), move |state| {
             let branch = tracking_status
@@ -1596,7 +1670,7 @@ impl DisplayChip {
             // Shared container so padding, border, and corner radius stay
             // consistent with the other UDI chips.
             let mut chip_element = chip_container(content.finish(), None, appearance);
-            if state.is_hovered() && is_interactive {
+            if state.is_hovered() && (is_interactive || can_copy) {
                 chip_element = chip_element.with_background(theme.surface_2());
             }
 
@@ -1615,17 +1689,22 @@ impl DisplayChip {
             stack.finish()
         });
 
-        // Same click behavior as the plain git branch chip: open the branch
-        // switcher menu.
-        let hover = if !is_interactive {
-            hover.finish()
-        } else {
+        let hover = if is_interactive {
             hover
                 .on_click(|ctx, _app, _position| {
                     ctx.dispatch_typed_action(DisplayChipAction::OpenBranchSelector);
                 })
                 .with_cursor(Cursor::PointingHand)
                 .finish()
+        } else if can_copy {
+            hover
+                .on_click(|ctx, _app, _position| {
+                    ctx.dispatch_typed_action(DisplayChipAction::CopyToClipboard);
+                })
+                .with_cursor(Cursor::PointingHand)
+                .finish()
+        } else {
+            hover.finish()
         };
 
         let mut stack = Stack::new().with_child(hover);
@@ -1844,10 +1923,12 @@ impl DisplayChip {
 
             let chip_text = self.text.clone();
             let is_in_agent_view = self.is_in_agent_view;
+            let can_copy = !self.text.trim().is_empty();
 
-            Hoverable::new(self.mouse_state.clone(), move |state| {
+            let hover = Hoverable::new(self.mouse_state.clone(), move |state| {
                 let mut config =
-                    UdiChipConfig::new_with_icon(Icon::Folder, font_color, chip_text.clone());
+                    UdiChipConfig::new_with_icon(Icon::Folder, font_color, chip_text.clone())
+                        .with_hovered(state.is_hovered() && can_copy);
                 if is_in_agent_view {
                     config = config.for_agent_view();
                 }
@@ -1855,20 +1936,38 @@ impl DisplayChip {
                 let chip_element = render_udi_chip(config, appearance);
                 let mut stack = Stack::new().with_child(chip_element);
 
-                if state.is_hovered() && !is_cli_agent_active {
-                    let tool_tip = appearance
-                        .ui_builder()
-                        .tool_tip("Working directory".to_string())
-                        .build()
-                        .finish();
+                if state.is_hovered() {
+                    let tooltip_label = if can_copy {
+                        Some("Copy path")
+                    } else if !is_cli_agent_active {
+                        Some("Working directory")
+                    } else {
+                        None
+                    };
+                    if let Some(label) = tooltip_label {
+                        let tool_tip = appearance
+                            .ui_builder()
+                            .tool_tip(label.to_string())
+                            .build()
+                            .finish();
 
-                    stack.add_positioned_overlay_child(tool_tip, udi_tooltip_positioning());
+                        stack.add_positioned_overlay_child(tool_tip, udi_tooltip_positioning());
+                    }
                 }
 
                 stack.finish()
-            })
-            .with_cursor(Cursor::Arrow)
-            .finish()
+            });
+
+            if can_copy {
+                hover
+                    .on_click(|ctx, _app, _position| {
+                        ctx.dispatch_typed_action(DisplayChipAction::CopyToClipboard);
+                    })
+                    .with_cursor(Cursor::PointingHand)
+                    .finish()
+            } else {
+                hover.with_cursor(Cursor::Arrow).finish()
+            }
         };
 
         stack.add_child(button);
@@ -2242,8 +2341,51 @@ impl TypedActionView for DisplayChip {
             DisplayChipAction::OpenGithubPullRequest(url) => {
                 ctx.open_url(url);
             }
+            DisplayChipAction::CopyToClipboard => {
+                if let Some((text, label)) = self.copy_text_and_label() {
+                    ctx.clipboard()
+                        .write(ClipboardContent::plain_text(text.clone()));
+                    let window_id = ctx.window_id();
+                    ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                        toast_stack.add_ephemeral_toast(
+                            DismissibleToast::success(format!("Copied {label}: {text}")),
+                            window_id,
+                            ctx,
+                        );
+                    });
+                }
+            }
         }
     }
+}
+
+pub(crate) fn working_directory_copy_text(chip_text: &str, home_dir: Option<&str>) -> String {
+    let trimmed = chip_text.trim();
+    if let Some(home) = home_dir.filter(|h| !h.is_empty()) {
+        if trimmed == "~" {
+            return home.to_string();
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+        if let Some(rest) = trimmed.strip_prefix("~\\") {
+            return format!("{}\\{}", home.trim_end_matches('\\'), rest);
+        }
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn git_branch_copy_text(
+    chip_text: &str,
+    tracking_status: Option<&GitBranchTrackingStatus>,
+) -> String {
+    if let Some(status) = tracking_status {
+        return status.branch.trim().to_string();
+    }
+    if let Some(status) = GitBranchTrackingStatus::from_display_text(chip_text) {
+        return status.branch.trim().to_string();
+    }
+    chip_text.trim().to_string()
 }
 
 /// Button theme for hint buttons in the classic input prompt.
