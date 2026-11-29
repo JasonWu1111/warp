@@ -22,3 +22,161 @@ fn is_http_or_https_url_filters_schemes() {
     assert!(!is_http_or_https_url("warp://settings"));
     assert!(!is_http_or_https_url("not a url"));
 }
+
+#[test]
+fn disambiguate_repo_names_prefixes_parent_only_on_collisions() {
+    let repo_a = LocalOrRemotePath::Local(PathBuf::from("/ws/services/api"));
+    let repo_b = LocalOrRemotePath::Local(PathBuf::from("/ws/legacy/api"));
+    let repo_c = LocalOrRemotePath::Local(PathBuf::from("/ws/frontend"));
+    let repos = vec![repo_a.clone(), repo_b.clone(), repo_c.clone()];
+    let base_names = HashMap::from([
+        (repo_a.clone(), "api".to_string()),
+        (repo_b.clone(), "api".to_string()),
+        (repo_c.clone(), "frontend".to_string()),
+    ]);
+
+    let result = disambiguate_repo_names(&repos, &base_names);
+    assert_eq!(
+        result.get(&repo_a).map(String::as_str),
+        Some("services/api")
+    );
+    assert_eq!(result.get(&repo_b).map(String::as_str), Some("legacy/api"));
+    assert_eq!(result.get(&repo_c).map(String::as_str), Some("frontend"));
+}
+
+#[test]
+fn format_repo_dropdown_label_includes_line_or_file_stats() {
+    assert_eq!(format_repo_dropdown_label("repo-a", None), "repo-a");
+    assert_eq!(
+        format_repo_dropdown_label(
+            "repo-a",
+            Some(&GitLineChanges {
+                files_changed: 3,
+                lines_added: 12,
+                lines_removed: 4,
+            })
+        ),
+        "repo-a (+12 -4)"
+    );
+    assert_eq!(
+        format_repo_dropdown_label(
+            "repo-b",
+            Some(&GitLineChanges {
+                files_changed: 1,
+                lines_added: 0,
+                lines_removed: 0,
+            })
+        ),
+        "repo-b (1 file)"
+    );
+    assert_eq!(
+        format_repo_dropdown_label(
+            "repo-c",
+            Some(&GitLineChanges {
+                files_changed: 2,
+                lines_added: 0,
+                lines_removed: 0,
+            })
+        ),
+        "repo-c (2 files)"
+    );
+}
+
+#[test]
+fn sort_repos_dirty_first_orders_by_change_size_and_preserves_ties() {
+    let clean_first = LocalOrRemotePath::Local(PathBuf::from("/ws/clean-1"));
+    let small_dirty = LocalOrRemotePath::Local(PathBuf::from("/ws/dirty-small"));
+    let clean_second = LocalOrRemotePath::Local(PathBuf::from("/ws/clean-2"));
+    let large_dirty = LocalOrRemotePath::Local(PathBuf::from("/ws/dirty-large"));
+    let tie_dirty = LocalOrRemotePath::Local(PathBuf::from("/ws/dirty-tie"));
+
+    let mut repos = vec![
+        clean_first.clone(),
+        small_dirty.clone(),
+        clean_second.clone(),
+        large_dirty.clone(),
+        tie_dirty.clone(),
+    ];
+    let stats = HashMap::from([
+        (
+            small_dirty.clone(),
+            GitLineChanges {
+                files_changed: 1,
+                lines_added: 3,
+                lines_removed: 1,
+            },
+        ),
+        (
+            large_dirty.clone(),
+            GitLineChanges {
+                files_changed: 4,
+                lines_added: 20,
+                lines_removed: 10,
+            },
+        ),
+        (
+            tie_dirty.clone(),
+            GitLineChanges {
+                files_changed: 1,
+                lines_added: 2,
+                lines_removed: 2,
+            },
+        ),
+    ]);
+
+    sort_repos_dirty_first(&mut repos, &stats);
+    assert_eq!(
+        repos,
+        vec![
+            large_dirty,
+            small_dirty,
+            tie_dirty,
+            clean_first,
+            clean_second
+        ]
+    );
+}
+
+#[test]
+fn format_multi_repo_diff_tooltip_lists_disambiguated_breakdown() {
+    let repo_a = LocalOrRemotePath::Local(PathBuf::from("/ws/services/api"));
+    let repo_b = LocalOrRemotePath::Local(PathBuf::from("/ws/legacy/api"));
+    let repo_c = LocalOrRemotePath::Local(PathBuf::from("/ws/docs"));
+    let entries = vec![
+        RepoDiffEntry {
+            repo_path: repo_a.clone(),
+            changes: GitLineChanges {
+                files_changed: 2,
+                lines_added: 637,
+                lines_removed: 0,
+            },
+        },
+        RepoDiffEntry {
+            repo_path: repo_b.clone(),
+            changes: GitLineChanges {
+                files_changed: 1,
+                lines_added: 3,
+                lines_removed: 1,
+            },
+        },
+        RepoDiffEntry {
+            repo_path: repo_c.clone(),
+            changes: GitLineChanges {
+                files_changed: 1,
+                lines_added: 0,
+                lines_removed: 0,
+            },
+        },
+    ];
+    let base_names = HashMap::from([
+        (repo_a, "api".to_string()),
+        (repo_b, "api".to_string()),
+        (repo_c, "docs".to_string()),
+    ]);
+
+    let tooltip = format_multi_repo_diff_tooltip_with_names(&entries, &base_names, Some("⌘⇧G"));
+    assert_eq!(
+        tooltip,
+        "Code review (3 repos · ⌘⇧G)\nservices/api: +637 -0\nlegacy/api: +3 -1\ndocs: 1 file"
+    );
+}

@@ -8,7 +8,7 @@ use repo_metadata::repositories::DetectedRepositories;
 use repo_metadata::watcher::DirectoryWatcher;
 use warpui::{App, EntityId};
 
-use super::PaneGroupRepositoryRoots;
+use super::{PaneGroupRepositoryRoots, discover_child_git_repos_sync, should_scan_for_child_repos};
 use crate::code::buffer_location::LocalOrRemotePath;
 use crate::pane_group::WorkingDirectoriesModel;
 
@@ -589,4 +589,66 @@ fn clear_selected_review_repo_removes_only_the_targeted_pane_group_entry() {
             );
         });
     });
+}
+
+#[test]
+fn discover_child_git_repos_supports_two_levels_and_skips_ignored_dirs() {
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let workspace = temp_dir.path().join("workspace");
+
+    // Depth 1: standard .git directory (with a nested repo inside that must not be scanned).
+    let depth1_repo = workspace.join("repo-a");
+    fs::create_dir_all(depth1_repo.join(".git")).expect("create repo-a/.git");
+    fs::create_dir_all(depth1_repo.join("inner-submodule").join(".git"))
+        .expect("create inner-submodule/.git");
+
+    // Depth 1: worktree / submodule with a .git file.
+    let depth1_worktree = workspace.join("repo-worktree");
+    fs::create_dir_all(&depth1_worktree).expect("create repo-worktree");
+    fs::write(depth1_worktree.join(".git"), "gitdir: /somewhere/else").expect("write .git file");
+
+    // Depth 2: nested git repo under a non-git group directory.
+    let depth2_repo = workspace.join("services").join("api");
+    fs::create_dir_all(depth2_repo.join(".git")).expect("create services/api/.git");
+
+    // Depth 3: too deep, must be ignored.
+    let depth3_repo = workspace.join("services").join("nested").join("too-deep");
+    fs::create_dir_all(depth3_repo.join(".git")).expect("create depth-3 repo");
+
+    // Hidden and build directories must be skipped.
+    fs::create_dir_all(workspace.join(".hidden").join(".git")).expect("create hidden repo");
+    fs::create_dir_all(workspace.join("node_modules").join("pkg").join(".git"))
+        .expect("create node_modules repo");
+    fs::create_dir_all(workspace.join("target").join("sub").join(".git"))
+        .expect("create target repo");
+
+    #[cfg(unix)]
+    {
+        let external_repo = temp_dir.path().join("external-repo");
+        fs::create_dir_all(external_repo.join(".git")).expect("create external repo");
+        std::os::unix::fs::symlink(&external_repo, workspace.join("linked-repo"))
+            .expect("create symlink");
+    }
+
+    let discovered = discover_child_git_repos_sync(&workspace);
+    let expected = vec![
+        dunce::canonicalize(&depth1_repo).expect("canonical depth1_repo"),
+        dunce::canonicalize(&depth1_worktree).expect("canonical depth1_worktree"),
+        dunce::canonicalize(&depth2_repo).expect("canonical depth2_repo"),
+    ];
+    assert_eq!(discovered, expected);
+}
+
+#[test]
+fn should_scan_for_child_repos_rejects_root_home_and_system_dirs() {
+    assert!(!should_scan_for_child_repos(std::path::Path::new("/")));
+    if let Some(home) = dirs::home_dir() {
+        let canonical_home = dunce::canonicalize(&home).unwrap_or(home);
+        assert!(!should_scan_for_child_repos(&canonical_home));
+    }
+    #[cfg(unix)]
+    {
+        assert!(!should_scan_for_child_repos(std::path::Path::new("/tmp")));
+        assert!(!should_scan_for_child_repos(std::path::Path::new("/Users")));
+    }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 #[cfg(feature = "local_fs")]
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 #[cfg(feature = "local_fs")]
 use std::path::Path;
 #[cfg(feature = "local_fs")]
@@ -11,15 +11,17 @@ use indexmap::IndexSet;
 #[cfg(feature = "local_fs")]
 use remote_server::manager::RemoteServerManager;
 #[cfg(feature = "local_fs")]
-use repo_metadata::repositories::DetectedRepositories;
+use repo_metadata::repositories::{DetectedRepositories, RepoDetectionSource};
+#[cfg(feature = "local_fs")]
+use repo_metadata::watcher::DirectoryWatcher;
 use warp_core::SessionId;
 #[cfg(feature = "local_fs")]
 use warp_errors::report_error;
 #[cfg(feature = "local_fs")]
 use warp_util::remote_path::RemotePath;
 #[cfg(feature = "local_fs")]
-use warpui::{AppContext, SingletonEntity as _};
-use warpui::{Entity, EntityId, ModelContext, ModelHandle, ViewHandle};
+use warpui::SingletonEntity as _;
+use warpui::{AppContext, Entity, EntityId, ModelContext, ModelHandle, ViewHandle};
 
 use crate::code::buffer_location::LocalOrRemotePath;
 #[cfg(feature = "local_fs")]
@@ -29,8 +31,143 @@ use crate::code_review::comments::{
     AttachedReviewComment, PendingImportedReviewComment, ReviewCommentBatch,
 };
 use crate::code_review::diff_state::{DiffMode, DiffStateModel};
+#[cfg(feature = "local_fs")]
+use crate::code_review::git_repo_model::{GitRepoModels, GitRepoStatusEvent, GitRepoStatusModel};
+use crate::context_chips::display_chip::GitLineChanges;
 use crate::workspace::view::file_search::view::FileSearchView;
 use crate::workspace::view::global_search::view::GlobalSearchView;
+
+#[cfg(feature = "local_fs")]
+const MAX_CHILD_REPO_SCAN_DEPTH: usize = 2;
+#[cfg(feature = "local_fs")]
+const MAX_DISCOVERED_CHILD_REPOS: usize = 24;
+#[cfg(feature = "local_fs")]
+const MAX_SCANNED_CHILD_DIRS: usize = 200;
+#[cfg(feature = "local_fs")]
+const SKIPPED_CHILD_SCAN_DIR_NAMES: &[&str] = &[
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "DerivedData",
+    "Pods",
+    "vendor",
+    "__pycache__",
+    "venv",
+    "out",
+    "tmp",
+    "Library",
+    "Applications",
+    "System",
+];
+
+#[cfg(feature = "local_fs")]
+fn should_scan_for_child_repos(dir: &Path) -> bool {
+    if dir.parent().is_none() {
+        return false;
+    }
+
+    if let Some(home_dir) = dirs::home_dir() {
+        let canonical_home = dunce::canonicalize(&home_dir).unwrap_or(home_dir);
+        if dir == canonical_home {
+            return false;
+        }
+    }
+
+    // Avoid scanning system/top-level shared directories where a depth-2 walk is noisy and slow.
+    #[cfg(unix)]
+    {
+        const EXCLUDED_SYSTEM_DIRS: &[&str] = &[
+            "/Users",
+            "/home",
+            "/tmp",
+            "/var",
+            "/private/tmp",
+            "/private/var",
+            "/opt",
+            "/usr",
+            "/etc",
+            "/Applications",
+            "/Library",
+            "/System",
+            "/Volumes",
+        ];
+        if EXCLUDED_SYSTEM_DIRS.iter().any(|p| dir == Path::new(p)) {
+            return false;
+        }
+    }
+
+    true
+}
+
+#[cfg(feature = "local_fs")]
+fn has_git_marker(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(".git")).is_ok()
+}
+
+/// Scans a non-git workspace directory up to [`MAX_CHILD_REPO_SCAN_DEPTH`] levels deep for
+/// nested git repositories (supporting both `.git` directories and `.git` worktree/submodule
+/// files). Does not follow symlinks and does not recurse into a discovered git repository.
+#[cfg(feature = "local_fs")]
+fn discover_child_git_repos_sync(workspace_dir: &Path) -> Vec<PathBuf> {
+    if !should_scan_for_child_repos(workspace_dir) || has_git_marker(workspace_dir) {
+        return Vec::new();
+    }
+
+    let mut discovered = Vec::new();
+    let mut seen = HashSet::new();
+    let mut queue = VecDeque::from([(workspace_dir.to_path_buf(), 0usize)]);
+    let mut scanned_dirs = 0usize;
+
+    while let Some((current_dir, depth)) = queue.pop_front() {
+        if depth >= MAX_CHILD_REPO_SCAN_DEPTH {
+            continue;
+        }
+        let Ok(read_dir) = std::fs::read_dir(&current_dir) else {
+            continue;
+        };
+
+        let mut entries: Vec<_> = read_dir.filter_map(Result::ok).collect();
+        entries.sort_by_key(|entry| entry.file_name());
+
+        for entry in entries {
+            if discovered.len() >= MAX_DISCOVERED_CHILD_REPOS
+                || scanned_dirs >= MAX_SCANNED_CHILD_DIRS
+            {
+                return discovered;
+            }
+
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            // Skip symlinks and non-directories to avoid cycles and slow network mounts.
+            if !file_type.is_dir() {
+                continue;
+            }
+
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if name_str.starts_with('.') || SKIPPED_CHILD_SCAN_DIR_NAMES.contains(&name_str) {
+                continue;
+            }
+
+            scanned_dirs += 1;
+            let child_path = entry.path();
+            if has_git_marker(&child_path) {
+                let canonical = dunce::canonicalize(&child_path).unwrap_or(child_path);
+                if seen.insert(canonical.clone()) {
+                    discovered.push(canonical);
+                }
+            } else if depth + 1 < MAX_CHILD_REPO_SCAN_DEPTH {
+                queue.push_back((child_path, depth + 1));
+            }
+        }
+    }
+
+    discovered
+}
 
 /// Type-safe wrapper around the map of `LocalOrRemotePath` → `DiffStateModel`.
 ///
@@ -202,6 +339,14 @@ impl PaneGroupRepositoryRoots {
         )
     }
 
+    /// Returns all pane groups currently referencing `path`.
+    fn pane_groups_for_path(&self, path: &LocalOrRemotePath) -> Vec<EntityId> {
+        self.path_to_pane_groups
+            .get(path)
+            .map(|groups| groups.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
     /// Remove `pane_group_id` from the reverse-map entry for `path`.
     /// Returns `true` if removing this reference left `path` with no pane groups
     /// referencing it — i.e. the path is now globally orphaned.
@@ -225,6 +370,21 @@ impl PaneGroupRepositoryRoots {
 pub struct WorkingDirectory {
     pub path: LocalOrRemotePath,
     pub terminal_id: Option<EntityId>,
+}
+
+/// Diff stats for a single repository with uncommitted changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepoDiffEntry {
+    pub repo_path: LocalOrRemotePath,
+    pub changes: GitLineChanges,
+}
+
+/// Aggregated diff summary across all repositories active in a pane group.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PaneGroupDiffSummary {
+    pub total: GitLineChanges,
+    /// Repositories with non-empty changes, sorted by change size descending.
+    pub dirty_repos: Vec<RepoDiffEntry>,
 }
 
 /// Events emitted when the set of working directories changes
@@ -253,6 +413,11 @@ pub enum WorkingDirectoriesEvent {
         repository_terminal_map: HashMap<LocalOrRemotePath, EntityId>,
         /// The repository path of the focused terminal, if any
         focused_repo: Option<LocalOrRemotePath>,
+    },
+    /// Diff stats metadata changed for one or more repositories in a pane group.
+    RepoStatsChanged {
+        /// The PaneGroup whose repository diff stats changed
+        pane_group_id: EntityId,
     },
 }
 
@@ -302,6 +467,12 @@ pub struct WorkingDirectoriesModel {
     global_search_views: HashMap<EntityId, ViewHandle<GlobalSearchView>>,
     file_search_views: HashMap<EntityId, ViewHandle<FileSearchView>>,
     file_tree_views: HashMap<EntityId, ViewHandle<FileTreeView>>,
+    /// Cached child git repository roots discovered under non-git workspace directories.
+    discovered_child_repos: HashMap<PathBuf, Vec<PathBuf>>,
+    /// Workspace directories currently being scanned asynchronously for child git repositories.
+    pending_child_repo_scans: HashSet<PathBuf>,
+    /// Shared per-repository git status models for live diff stats across all active repos.
+    repo_status_models: HashMap<LocalOrRemotePath, ModelHandle<GitRepoStatusModel>>,
 }
 
 #[derive(Default)]
@@ -437,10 +608,257 @@ impl WorkingDirectoriesModel {
                     model.stop_active_watcher(ctx);
                 });
             }
+            self.repo_status_models.remove(&repo_key);
             for views in self.code_review_views.values_mut() {
                 views.remove(&repo_key);
             }
         }
+    }
+
+    /// Returns live HEAD diff line changes for a tracked repository, if non-empty.
+    pub fn diff_line_changes_for_repo(
+        &self,
+        repo_path: &LocalOrRemotePath,
+        ctx: &AppContext,
+    ) -> Option<GitLineChanges> {
+        let status_model = self.repo_status_models.get(repo_path)?;
+        let metadata = status_model.as_ref(ctx).metadata(ctx)?;
+        let changes = GitLineChanges::from_diff_stats(&metadata.stats_against_head);
+        (changes.files_changed > 0 || changes.lines_added > 0 || changes.lines_removed > 0)
+            .then_some(changes)
+    }
+
+    /// Returns aggregated HEAD diff stats and the sorted list of dirty repositories for a pane
+    /// group.
+    pub fn aggregated_diff_summary_for_pane_group(
+        &self,
+        pane_group_id: EntityId,
+        ctx: &AppContext,
+    ) -> Option<PaneGroupDiffSummary> {
+        let repos = self.repository_roots.get(pane_group_id)?;
+        let mut total = GitLineChanges {
+            files_changed: 0,
+            lines_added: 0,
+            lines_removed: 0,
+        };
+        let mut dirty_repos = Vec::new();
+        for repo in repos {
+            if let Some(changes) = self.diff_line_changes_for_repo(repo, ctx) {
+                total.files_changed = total.files_changed.saturating_add(changes.files_changed);
+                total.lines_added = total.lines_added.saturating_add(changes.lines_added);
+                total.lines_removed = total.lines_removed.saturating_add(changes.lines_removed);
+                dirty_repos.push(RepoDiffEntry {
+                    repo_path: repo.clone(),
+                    changes,
+                });
+            }
+        }
+        if dirty_repos.is_empty() {
+            return None;
+        }
+        dirty_repos.sort_by(|a, b| {
+            let score_a = a
+                .changes
+                .lines_added
+                .saturating_add(a.changes.lines_removed)
+                .saturating_add(a.changes.files_changed);
+            let score_b = b
+                .changes
+                .lines_added
+                .saturating_add(b.changes.lines_removed)
+                .saturating_add(b.changes.files_changed);
+            score_b.cmp(&score_a)
+        });
+        Some(PaneGroupDiffSummary { total, dirty_repos })
+    }
+
+    /// Returns summed HEAD diff line changes across all repositories active in a pane group.
+    pub fn aggregated_diff_line_changes_for_pane_group(
+        &self,
+        pane_group_id: EntityId,
+        ctx: &AppContext,
+    ) -> Option<GitLineChanges> {
+        self.aggregated_diff_summary_for_pane_group(pane_group_id, ctx)
+            .map(|summary| summary.total)
+    }
+
+    /// Picks the best repository to open for a pane group: saved manual selection if still active,
+    /// otherwise the dirty repository with the largest change count, falling back to the first
+    /// available repository.
+    pub fn preferred_repo_for_pane_group(
+        &self,
+        pane_group_id: EntityId,
+        ctx: &AppContext,
+    ) -> Option<LocalOrRemotePath> {
+        let repos: Vec<LocalOrRemotePath> = self
+            .most_recent_repositories_for_pane_group(pane_group_id)?
+            .collect();
+        if repos.is_empty() {
+            return None;
+        }
+        if let Some(saved) = self.get_selected_review_repo(pane_group_id)
+            && repos.contains(saved)
+        {
+            return Some(saved.clone());
+        }
+        repos
+            .iter()
+            .filter_map(|repo| {
+                let changes = self.diff_line_changes_for_repo(repo, ctx)?;
+                let score = changes
+                    .lines_added
+                    .saturating_add(changes.lines_removed)
+                    .saturating_add(changes.files_changed);
+                (score > 0).then_some((repo, std::cmp::Reverse(score)))
+            })
+            .min_by_key(|(_, rev_score)| *rev_score)
+            .map(|(repo, _)| repo.clone())
+            .or_else(|| repos.into_iter().next())
+    }
+
+    fn ensure_repo_status_subscriptions(
+        &mut self,
+        repos: &[LocalOrRemotePath],
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if !ctx.has_singleton_model::<GitRepoModels>() {
+            return;
+        }
+        for repo in repos {
+            if self.repo_status_models.contains_key(repo) {
+                continue;
+            }
+            let subscribed =
+                GitRepoModels::handle(ctx).update(ctx, |models, ctx| models.subscribe(repo, ctx));
+            if let Ok(status_model) = subscribed {
+                let repo_key = repo.clone();
+                ctx.subscribe_to_model(&status_model, move |me, _, event, ctx| match event {
+                    GitRepoStatusEvent::MetadataChanged => {
+                        for pane_group_id in me.repository_roots.pane_groups_for_path(&repo_key) {
+                            ctx.emit(WorkingDirectoriesEvent::RepoStatsChanged { pane_group_id });
+                        }
+                    }
+                });
+                self.repo_status_models.insert(repo.clone(), status_model);
+            }
+        }
+    }
+
+    fn evict_unused_child_repo_caches(&mut self) {
+        if self.discovered_child_repos.is_empty() {
+            return;
+        }
+        self.discovered_child_repos.retain(|workspace_dir, _| {
+            let key = LocalOrRemotePath::Local(workspace_dir.clone());
+            self.pane_groups.values().any(|dirs| dirs.contains(&key))
+        });
+    }
+
+    fn spawn_child_repo_scan(&mut self, workspace_dir: PathBuf, ctx: &mut ModelContext<Self>) {
+        if !self.pending_child_repo_scans.insert(workspace_dir.clone()) {
+            return;
+        }
+        let scan_dir = workspace_dir.clone();
+        ctx.spawn(
+            async move { blocking::unblock(move || discover_child_git_repos_sync(&scan_dir)).await },
+            move |me, discovered_repos, ctx| {
+                me.pending_child_repo_scans.remove(&workspace_dir);
+
+                let workspace_key = LocalOrRemotePath::Local(workspace_dir.clone());
+                let still_referenced = me
+                    .pane_groups
+                    .values()
+                    .any(|dirs| dirs.contains(&workspace_key));
+                if !still_referenced {
+                    return;
+                }
+
+                if discovered_repos.is_empty() {
+                    me.discovered_child_repos.insert(workspace_dir, Vec::new());
+                    return;
+                }
+
+                if !ctx.has_singleton_model::<DirectoryWatcher>() {
+                    return;
+                }
+
+                let detect_futures: Vec<_> = discovered_repos
+                    .into_iter()
+                    .map(|repo_path| {
+                        let repo_str = repo_path.to_string_lossy().into_owned();
+                        DetectedRepositories::handle(ctx).update(ctx, |repos, ctx| {
+                            repos.detect_possible_local_git_repo(
+                                &repo_str,
+                                RepoDetectionSource::CodeReviewInitialization,
+                                ctx,
+                            )
+                        })
+                    })
+                    .collect();
+
+                ctx.spawn(
+                    async move { futures::future::join_all(detect_futures).await },
+                    move |me, detected_results, ctx| {
+                        let mut seen = HashSet::new();
+                        let detected_roots: Vec<PathBuf> = detected_results
+                            .into_iter()
+                            .flatten()
+                            .filter(|path| seen.insert(path.clone()))
+                            .collect();
+
+                        let workspace_key = LocalOrRemotePath::Local(workspace_dir.clone());
+                        let affected_pane_groups: Vec<EntityId> = me
+                            .pane_groups
+                            .iter()
+                            .filter_map(|(&pane_group_id, dirs)| {
+                                dirs.contains(&workspace_key).then_some(pane_group_id)
+                            })
+                            .collect();
+
+                        if affected_pane_groups.is_empty() {
+                            return;
+                        }
+
+                        me.discovered_child_repos
+                            .insert(workspace_dir, detected_roots.clone());
+                        if detected_roots.is_empty() {
+                            return;
+                        }
+
+                        for pane_group_id in affected_pane_groups {
+                            let terminal_id =
+                                me.get_terminal_id_for_root_path(pane_group_id, &workspace_key);
+                            let mut changed = false;
+                            for repo_root in &detected_roots {
+                                let repo_key = LocalOrRemotePath::Local(repo_root.clone());
+                                if let Some(terminal_id) = terminal_id {
+                                    me.directory_to_terminal
+                                        .entry(pane_group_id)
+                                        .or_default()
+                                        .entry(repo_key.clone())
+                                        .or_insert(terminal_id);
+                                }
+                                if me.repository_roots.insert(pane_group_id, repo_key) {
+                                    changed = true;
+                                }
+                            }
+                            let active_repos: Vec<LocalOrRemotePath> = me
+                                .repository_roots
+                                .get(pane_group_id)
+                                .map(|repos| repos.iter().cloned().collect())
+                                .unwrap_or_default();
+                            me.ensure_repo_status_subscriptions(&active_repos, ctx);
+                            if changed {
+                                me.emit_repositories_changed(pane_group_id, ctx);
+                                ctx.emit(WorkingDirectoriesEvent::RepoStatsChanged {
+                                    pane_group_id,
+                                });
+                            }
+                        }
+                    },
+                );
+            },
+        );
     }
 
     /// Get or create a ReviewCommentBatch for a specific repository.
@@ -586,6 +1004,7 @@ impl WorkingDirectoriesModel {
         let did_remove_terminals = self.directory_to_terminal.remove(&pane_group_id).is_some();
         let orphaned_repos = self.repository_roots.remove_pane_group(pane_group_id);
         let did_remove_repos = orphaned_repos.is_some();
+        self.evict_unused_child_repo_caches();
 
         if let Some(orphaned_repos) = orphaned_repos {
             self.drop_unused_diff_state_models(orphaned_repos, ctx);
@@ -751,17 +1170,36 @@ impl WorkingDirectoriesModel {
         // (IndexSet maintains insertion order and auto-deduplicates)
         let pane_group_roots = self.pane_groups.entry(pane_group_id).or_default();
         update_index_set(pane_group_roots, new_display_roots);
+        self.evict_unused_child_repo_caches();
 
-        // Build repo roots and their terminal associations
-        // First pass: collect all local repo roots and build initial mapping
-        let new_local_repo_roots: Vec<PathBuf> = self
+        // Build repo roots and their terminal associations.
+        // For non-git workspace directories, include any cached child repos (up to depth 2)
+        // and queue an asynchronous scan when not yet cached.
+        let mut new_local_repo_roots: Vec<PathBuf> = Vec::new();
+        let mut child_repo_workspace_parents: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let mut dirs_to_scan_for_child_repos: Vec<PathBuf> = Vec::new();
+        let local_pane_dirs: Vec<PathBuf> = self
             .pane_groups
             .get(&pane_group_id)
             .into_iter()
             .flat_map(|dirs| dirs.iter())
-            .filter_map(|lor| lor.to_local_path())
-            .filter_map(|dir| self.get_repo_root_for_path(dir, ctx))
+            .filter_map(|lor| lor.to_local_path().map(Path::to_path_buf))
             .collect();
+        for dir in &local_pane_dirs {
+            if let Some(repo_root) = self.get_repo_root_for_path(dir, ctx) {
+                new_local_repo_roots.push(repo_root);
+            } else if let Some(child_repos) = self.discovered_child_repos.get(dir) {
+                for child_repo in child_repos {
+                    new_local_repo_roots.push(child_repo.clone());
+                    child_repo_workspace_parents.push((child_repo.clone(), dir.clone()));
+                }
+            } else if should_scan_for_child_repos(dir)
+                && !self.pending_child_repo_scans.contains(dir)
+                && ctx.has_singleton_model::<DirectoryWatcher>()
+            {
+                dirs_to_scan_for_child_repos.push(dir.clone());
+            }
+        }
         let mut new_roots: HashSet<PathBuf> =
             HashSet::from_iter(new_local_repo_roots.iter().cloned());
         new_roots.extend(new_local_root_paths.iter().cloned());
@@ -822,6 +1260,18 @@ impl WorkingDirectoriesModel {
             }
         }
 
+        // Associate discovered child repos with their parent workspace terminal after computing
+        // `focused_repo`, so a terminal sitting in a non-git workspace root is not misattributed
+        // as focused on an arbitrary child repo.
+        for (child_repo, workspace_dir) in child_repo_workspace_parents {
+            let workspace_key = LocalOrRemotePath::Local(workspace_dir);
+            if let Some(&terminal_id) = new_root_to_terminal.get(&workspace_key) {
+                new_root_to_terminal
+                    .entry(LocalOrRemotePath::Local(child_repo))
+                    .or_insert(terminal_id);
+            }
+        }
+
         // Build the unified set of repo roots (local + remote).
         let mut new_repo_roots_wrapped: Vec<LocalOrRemotePath> = new_local_repo_roots
             .into_iter()
@@ -870,10 +1320,16 @@ impl WorkingDirectoriesModel {
             self.emit_repositories_changed(pane_group_id, ctx);
         }
 
+        self.ensure_repo_status_subscriptions(&new_deduplicated_repos, ctx);
+
         if old_focused_repo != focused_repo {
             self.focused_repo
                 .insert(pane_group_id, focused_repo.clone());
             self.emit_focused_repo_changed(pane_group_id, focused_repo, ctx);
+        }
+
+        for workspace_dir in dirs_to_scan_for_child_repos {
+            self.spawn_child_repo_scan(workspace_dir, ctx);
         }
     }
 
@@ -901,7 +1357,11 @@ impl WorkingDirectoriesModel {
         repo_key: LocalOrRemotePath,
         ctx: &mut ModelContext<Self>,
     ) {
-        if self.repository_roots.insert(pane_group_id, repo_key) {
+        if self
+            .repository_roots
+            .insert(pane_group_id, repo_key.clone())
+        {
+            self.ensure_repo_status_subscriptions(&[repo_key], ctx);
             self.emit_repositories_changed(pane_group_id, ctx);
         }
     }
@@ -1048,6 +1508,38 @@ impl WorkingDirectoriesModel {
         _preferred_session: Option<SessionId>,
         _ctx: &mut ModelContext<Self>,
     ) -> Option<ModelHandle<DiffStateModel>> {
+        None
+    }
+
+    pub fn diff_line_changes_for_repo(
+        &self,
+        _repo_path: &LocalOrRemotePath,
+        _ctx: &AppContext,
+    ) -> Option<GitLineChanges> {
+        None
+    }
+
+    pub fn aggregated_diff_summary_for_pane_group(
+        &self,
+        _pane_group_id: EntityId,
+        _ctx: &AppContext,
+    ) -> Option<PaneGroupDiffSummary> {
+        None
+    }
+
+    pub fn aggregated_diff_line_changes_for_pane_group(
+        &self,
+        _pane_group_id: EntityId,
+        _ctx: &AppContext,
+    ) -> Option<GitLineChanges> {
+        None
+    }
+
+    pub fn preferred_repo_for_pane_group(
+        &self,
+        _pane_group_id: EntityId,
+        _ctx: &AppContext,
+    ) -> Option<LocalOrRemotePath> {
         None
     }
 

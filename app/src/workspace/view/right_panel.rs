@@ -13,9 +13,9 @@ use warpui::clipboard::ClipboardContent;
 use warpui::elements::{
     Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
     CrossAxisAlignment, DispatchEventResult, DragBarSide, DropShadow, Element, Empty, EventHandler,
-    Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, NativeWebViewSurface, ParentElement,
-    PositionedElementAnchor, Radius, Rect, Resizable, ResizableStateHandle, Shrinkable, Text,
-    resizable_state_handle,
+    Flex, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, NativeWebViewSurface,
+    ParentElement, PositionedElementAnchor, Radius, Rect, Resizable, ResizableStateHandle,
+    Shrinkable, Text, Wrap, resizable_state_handle,
 };
 use warpui::fonts::{Properties, Weight};
 use warpui::keymap::EditableBinding;
@@ -32,6 +32,8 @@ use crate::appearance::{Appearance, AppearanceEvent};
 use crate::code::SaveOutcome;
 use crate::code::buffer_location::LocalOrRemotePath;
 #[cfg(feature = "local_fs")]
+use crate::code::editor::{add_color, remove_color};
+#[cfg(feature = "local_fs")]
 use crate::code::editor_management::CodeSource;
 #[cfg(feature = "local_fs")]
 use crate::code::view::{CodeView, CodeViewEvent};
@@ -44,6 +46,7 @@ use crate::code_review::code_review_view::{
 };
 use crate::code_review::diff_state::DiffStateModel;
 use crate::code_review::telemetry_event::CodeReviewContextDestination;
+use crate::context_chips::display_chip::GitLineChanges;
 use crate::drive::panel::{MAX_SIDEBAR_WIDTH_RATIO, MIN_SIDEBAR_WIDTH};
 #[cfg(feature = "local_fs")]
 use crate::notebooks::file::{FileNotebookEvent, FileNotebookView};
@@ -52,7 +55,8 @@ use crate::pane_group::PaneEvent;
 use crate::pane_group::pane::view::header::PANE_HEADER_HEIGHT;
 use crate::pane_group::pane::view::header::components::HEADER_EDGE_PADDING;
 use crate::pane_group::{
-    Event as PaneGroupEvent, PaneGroup, WorkingDirectoriesEvent, WorkingDirectoriesModel,
+    Event as PaneGroupEvent, PaneGroup, RepoDiffEntry, WorkingDirectoriesEvent,
+    WorkingDirectoriesModel,
 };
 #[cfg(feature = "local_fs")]
 use crate::search::ItemHighlightState;
@@ -202,6 +206,8 @@ impl ReviewActionTargetProvider for RightPanelReviewActionTargetProvider {
 struct CodeReviewState {
     dropdown: ViewHandle<Dropdown<RightPanelAction>>,
     available_repos: Vec<LocalOrRemotePath>,
+    /// Persistent mouse state handles for the dirty-repo quick-switch pill bar.
+    repo_pill_mouse_states: HashMap<LocalOrRemotePath, MouseStateHandle>,
     /// The repository path of the focused terminal
     focused_repo_path: Option<LocalOrRemotePath>,
     /// The repository path of the repository selected in the dropdown
@@ -214,6 +220,141 @@ struct CodeReviewState {
 struct CodeReviewSessionEnv {
     is_remote: bool,
     is_wsl: bool,
+}
+
+fn repo_change_score(changes: Option<&GitLineChanges>) -> u32 {
+    changes.map_or(0, |lc| {
+        lc.lines_added
+            .saturating_add(lc.lines_removed)
+            .saturating_add(lc.files_changed)
+    })
+}
+
+fn sort_repos_dirty_first(
+    repos: &mut [LocalOrRemotePath],
+    stats: &HashMap<LocalOrRemotePath, GitLineChanges>,
+) {
+    repos.sort_by(|a, b| {
+        let score_a = repo_change_score(stats.get(a));
+        let score_b = repo_change_score(stats.get(b));
+        score_b.cmp(&score_a)
+    });
+}
+
+pub(crate) fn disambiguate_repo_names(
+    repos: &[LocalOrRemotePath],
+    base_names: &HashMap<LocalOrRemotePath, String>,
+) -> HashMap<LocalOrRemotePath, String> {
+    let mut name_counts: HashMap<&str, usize> = HashMap::new();
+    for repo in repos {
+        if let Some(name) = base_names.get(repo) {
+            *name_counts.entry(name.as_str()).or_insert(0) += 1;
+        }
+    }
+
+    repos
+        .iter()
+        .map(|repo| {
+            let base = base_names
+                .get(repo)
+                .cloned()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| "Unknown".to_string());
+            let disambiguated = if name_counts.get(base.as_str()).copied().unwrap_or(0) > 1 {
+                let parent_name = match repo {
+                    LocalOrRemotePath::Local(path) => path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy().into_owned()),
+                    LocalOrRemotePath::Remote(remote) => remote
+                        .path
+                        .parent()
+                        .and_then(|p| p.file_name().map(str::to_owned)),
+                };
+                match parent_name.filter(|p| !p.is_empty()) {
+                    Some(parent) => format!("{parent}/{base}"),
+                    None => base,
+                }
+            } else {
+                base
+            };
+            (repo.clone(), disambiguated)
+        })
+        .collect()
+}
+
+fn format_repo_dropdown_label(name: &str, changes: Option<&GitLineChanges>) -> String {
+    match changes {
+        Some(lc) if lc.lines_added > 0 || lc.lines_removed > 0 => {
+            format!("{name} (+{} -{})", lc.lines_added, lc.lines_removed)
+        }
+        Some(lc) if lc.files_changed == 1 => format!("{name} (1 file)"),
+        Some(lc) if lc.files_changed > 1 => format!("{name} ({} files)", lc.files_changed),
+        _ => name.to_string(),
+    }
+}
+
+const MAX_TOOLTIP_DIRTY_REPOS: usize = 8;
+
+/// Formats a multi-line tooltip describing the per-repository breakdown for a multi-repo tab.
+pub(crate) fn format_multi_repo_diff_tooltip(
+    dirty_repos: &[RepoDiffEntry],
+    keybinding: Option<&str>,
+    ctx: &AppContext,
+) -> String {
+    let repo_paths: Vec<LocalOrRemotePath> = dirty_repos
+        .iter()
+        .map(|entry| entry.repo_path.clone())
+        .collect();
+    let base_names: HashMap<LocalOrRemotePath, String> = repo_paths
+        .iter()
+        .map(|repo_path| (repo_path.clone(), display_name_with_host(repo_path, ctx)))
+        .collect();
+    format_multi_repo_diff_tooltip_with_names(dirty_repos, &base_names, keybinding)
+}
+
+fn format_multi_repo_diff_tooltip_with_names(
+    dirty_repos: &[RepoDiffEntry],
+    base_names: &HashMap<LocalOrRemotePath, String>,
+    keybinding: Option<&str>,
+) -> String {
+    let repo_paths: Vec<LocalOrRemotePath> = dirty_repos
+        .iter()
+        .map(|entry| entry.repo_path.clone())
+        .collect();
+    let disambiguated = disambiguate_repo_names(&repo_paths, base_names);
+
+    let header = match keybinding {
+        Some(kb) => format!("Code review ({} repos · {kb})", dirty_repos.len()),
+        None => format!("Code review ({} repos)", dirty_repos.len()),
+    };
+    let mut lines = Vec::with_capacity(dirty_repos.len().min(MAX_TOOLTIP_DIRTY_REPOS) + 2);
+    lines.push(header);
+
+    for entry in dirty_repos.iter().take(MAX_TOOLTIP_DIRTY_REPOS) {
+        let name = disambiguated
+            .get(&entry.repo_path)
+            .map(String::as_str)
+            .unwrap_or("Unknown");
+        let stat_text = if entry.changes.lines_added > 0 || entry.changes.lines_removed > 0 {
+            format!(
+                "+{} -{}",
+                entry.changes.lines_added, entry.changes.lines_removed
+            )
+        } else if entry.changes.files_changed == 1 {
+            "1 file".to_string()
+        } else {
+            format!("{} files", entry.changes.files_changed)
+        };
+        lines.push(format!("{name}: {stat_text}"));
+    }
+
+    if dirty_repos.len() > MAX_TOOLTIP_DIRTY_REPOS {
+        let remaining = dirty_repos.len() - MAX_TOOLTIP_DIRTY_REPOS;
+        lines.push(format!("...and {remaining} more"));
+    }
+
+    lines.join("\n")
 }
 
 /// Resolve the repo-switcher dropdown's text color from the current theme.
@@ -265,6 +406,7 @@ impl CodeReviewState {
                 dropdown
             }),
             available_repos: vec![],
+            repo_pill_mouse_states: HashMap::new(),
             selected_repo_path: None,
             focused_repo_path: None,
             did_focused_repo_change: false,
@@ -275,6 +417,7 @@ impl CodeReviewState {
     fn set_available_repos(
         &mut self,
         _repos: Vec<LocalOrRemotePath>,
+        _working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         _ctx: &mut ViewContext<RightPanelView>,
     ) {
     }
@@ -282,7 +425,8 @@ impl CodeReviewState {
     #[cfg(feature = "local_fs")]
     fn set_available_repos(
         &mut self,
-        repos: Vec<LocalOrRemotePath>,
+        mut repos: Vec<LocalOrRemotePath>,
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         ctx: &mut ViewContext<RightPanelView>,
     ) {
         let should_clear = self
@@ -293,22 +437,68 @@ impl CodeReviewState {
         if should_clear {
             self.selected_repo_path = None;
         }
+        let stats = Self::collect_repo_stats(&repos, working_directories_model, ctx);
+        sort_repos_dirty_first(&mut repos, &stats);
+        self.repo_pill_mouse_states
+            .retain(|repo, _| repos.contains(repo));
+        for repo in &repos {
+            self.repo_pill_mouse_states.entry(repo.clone()).or_default();
+        }
         self.available_repos = repos;
 
-        self.update_repo_dropdown(ctx);
+        self.update_repo_dropdown(working_directories_model, ctx);
 
-        // Auto-select first repo if we have one and no selection yet
+        // Auto-select first repo (dirty repos are sorted first) if we have one and no selection yet.
         if self.selected_repo_path.is_none()
             && let Some(first_repo) = self.available_repos.first()
         {
-            self.set_selected_repo(first_repo.clone(), ctx);
+            self.set_selected_repo(first_repo.clone(), working_directories_model, ctx);
         }
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    fn refresh_repo_stats(
+        &mut self,
+        _working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
+        _allow_switch_from_clean_to_dirty: bool,
+        _ctx: &mut ViewContext<RightPanelView>,
+    ) {
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn refresh_repo_stats(
+        &mut self,
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
+        allow_switch_from_clean_to_dirty: bool,
+        ctx: &mut ViewContext<RightPanelView>,
+    ) {
+        if self.available_repos.is_empty() {
+            return;
+        }
+        let stats = Self::collect_repo_stats(&self.available_repos, working_directories_model, ctx);
+        sort_repos_dirty_first(&mut self.available_repos, &stats);
+
+        if allow_switch_from_clean_to_dirty {
+            let current_score = self
+                .selected_repo_path
+                .as_ref()
+                .map_or(0, |selected| repo_change_score(stats.get(selected)));
+            if current_score == 0
+                && let Some(first_repo) = self.available_repos.first()
+                && repo_change_score(stats.get(first_repo)) > 0
+            {
+                self.selected_repo_path = Some(first_repo.clone());
+            }
+        }
+
+        self.update_repo_dropdown(working_directories_model, ctx);
     }
 
     #[cfg(not(feature = "local_fs"))]
     pub fn set_selected_repo(
         &mut self,
         _repo_path: LocalOrRemotePath,
+        _working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         _ctx: &mut ViewContext<RightPanelView>,
     ) {
     }
@@ -317,9 +507,10 @@ impl CodeReviewState {
     pub fn set_selected_repo(
         &mut self,
         repo_path: LocalOrRemotePath,
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         ctx: &mut ViewContext<RightPanelView>,
     ) {
-        self.set_selected_repo_internal(repo_path, true, ctx);
+        self.set_selected_repo_internal(repo_path, true, working_directories_model, ctx);
     }
 
     pub fn set_focused_repo(
@@ -340,6 +531,7 @@ impl CodeReviewState {
         &mut self,
         repo_path: LocalOrRemotePath,
         update_dropdown: bool,
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         ctx: &mut ViewContext<RightPanelView>,
     ) {
         if repo_path.is_remote() && !FeatureFlag::RemoteCodeReview.is_enabled() {
@@ -354,33 +546,57 @@ impl CodeReviewState {
 
         // Only update the dropdown if requested (not when selection came from dropdown itself)
         if update_dropdown {
-            self.update_repo_dropdown(ctx);
+            self.update_repo_dropdown(working_directories_model, ctx);
         }
 
         ctx.notify();
     }
 
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
-    fn get_repo_display_name(
-        &self,
-        repo_path: &LocalOrRemotePath,
+    fn collect_repo_stats(
+        repos: &[LocalOrRemotePath],
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
         ctx: &AppContext,
-    ) -> Option<String> {
-        let name = display_name_with_host(repo_path, ctx);
-        (!name.is_empty()).then_some(name)
+    ) -> HashMap<LocalOrRemotePath, GitLineChanges> {
+        let model = working_directories_model.as_ref(ctx);
+        repos
+            .iter()
+            .filter_map(|repo| {
+                model
+                    .diff_line_changes_for_repo(repo, ctx)
+                    .map(|changes| (repo.clone(), changes))
+            })
+            .collect()
     }
 
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
-    fn update_repo_dropdown(&mut self, ctx: &mut ViewContext<RightPanelView>) {
+    fn update_repo_dropdown(
+        &mut self,
+        working_directories_model: &ModelHandle<WorkingDirectoriesModel>,
+        ctx: &mut ViewContext<RightPanelView>,
+    ) {
         // Collect data before borrowing mutably
         let (items, selected_display_name) = {
+            let base_names: HashMap<LocalOrRemotePath, String> = self
+                .available_repos
+                .iter()
+                .map(|repo_path| (repo_path.clone(), display_name_with_host(repo_path, ctx)))
+                .collect();
+            let disambiguated_names = disambiguate_repo_names(&self.available_repos, &base_names);
+            let stats =
+                Self::collect_repo_stats(&self.available_repos, working_directories_model, ctx);
+
+            let mut formatted_labels: HashMap<LocalOrRemotePath, String> = HashMap::new();
             let items: Vec<DropdownItem<RightPanelAction>> = self
                 .available_repos
                 .iter()
                 .map(|repo_path| {
-                    let display_name = self
-                        .get_repo_display_name(repo_path, ctx)
-                        .unwrap_or_else(|| "Unknown".to_string());
+                    let base_name = disambiguated_names
+                        .get(repo_path)
+                        .map(String::as_str)
+                        .unwrap_or("Unknown");
+                    let display_name = format_repo_dropdown_label(base_name, stats.get(repo_path));
+                    formatted_labels.insert(repo_path.clone(), display_name.clone());
                     DropdownItem::new(
                         display_name,
                         RightPanelAction::SelectRepo {
@@ -391,10 +607,13 @@ impl CodeReviewState {
                 })
                 .collect();
 
-            let selected_display_name = self
-                .selected_repo_path
-                .as_ref()
-                .and_then(|selected| self.get_repo_display_name(selected, ctx));
+            let selected_display_name = self.selected_repo_path.as_ref().and_then(|selected| {
+                formatted_labels.get(selected).cloned().or_else(|| {
+                    let name = display_name_with_host(selected, ctx);
+                    (!name.is_empty())
+                        .then(|| format_repo_dropdown_label(&name, stats.get(selected)))
+                })
+            });
 
             (items, selected_display_name)
         };
@@ -1290,7 +1509,12 @@ impl RightPanelView {
                     .and_then(|s| s.selected_repo_path.clone());
 
                 if let Some(state) = self.code_review_state.as_mut() {
-                    state.set_available_repos(repositories.clone(), ctx);
+                    let working_directories_model = self.working_directories_model.clone();
+                    state.set_available_repos(
+                        repositories.clone(),
+                        &working_directories_model,
+                        ctx,
+                    );
                 }
 
                 let new_selected = self
@@ -1333,7 +1557,30 @@ impl RightPanelView {
                 self.recompute_terminal_availability(ctx);
                 ctx.notify();
             }
-            _ => {}
+            WorkingDirectoriesEvent::RepoStatsChanged { pane_group_id } => {
+                let Some(active_pane_group) = &self.active_pane_group else {
+                    return;
+                };
+                if active_pane_group.id() != *pane_group_id {
+                    return;
+                }
+                let is_panel_open = active_pane_group.as_ref(ctx).right_panel_open;
+                let has_manual_selection = self
+                    .working_directories_model
+                    .as_ref(ctx)
+                    .get_selected_review_repo(*pane_group_id)
+                    .is_some();
+                let working_directories_model = self.working_directories_model.clone();
+                if let Some(state) = self.code_review_state.as_mut() {
+                    state.refresh_repo_stats(
+                        &working_directories_model,
+                        !is_panel_open && !has_manual_selection,
+                        ctx,
+                    );
+                }
+                ctx.notify();
+            }
+            WorkingDirectoriesEvent::DirectoriesChanged { .. } => {}
         }
     }
 
@@ -1373,7 +1620,7 @@ impl RightPanelView {
             // (when it's still in the repo list) or falls back to auto-selecting
             // the first repo, instead of preserving the previous tab's repo.
             state.selected_repo_path = saved_selection;
-            state.set_available_repos(active_repositories, ctx);
+            state.set_available_repos(active_repositories, working_directories_model, ctx);
         }
 
         let selected = self
@@ -1412,7 +1659,12 @@ impl RightPanelView {
         let pane_group_id = active_pane_group.id();
 
         if repo_dropdown_state.selected_repo_path.is_none() {
-            repo_dropdown_state.set_selected_repo(repo_path.clone(), ctx);
+            let working_directories_model = self.working_directories_model.clone();
+            repo_dropdown_state.set_selected_repo(
+                repo_path.clone(),
+                &working_directories_model,
+                ctx,
+            );
         }
         // Check if we already have a cached CodeReviewView
         let working_directories_model = self.working_directories_model.clone();
@@ -2103,10 +2355,14 @@ impl RightPanelView {
             let code_review_content =
                 Shrinkable::new(1.0, ChildView::new(&code_review_view).finish()).finish();
 
-            Flex::column()
-                .with_child(header)
-                .with_child(code_review_content)
-                .finish()
+            let mut column = Flex::column().with_child(header);
+            if let Some(dirty_repos_strip) =
+                self.render_dirty_repos_strip(state, selected_repo_path, appearance, app)
+            {
+                column.add_child(dirty_repos_strip);
+            }
+            column.add_child(code_review_content);
+            column.finish()
         } else {
             let simple_header = self.render_simple_header(close_button, app);
             Flex::column()
@@ -2116,6 +2372,183 @@ impl RightPanelView {
                 )
                 .finish()
         }
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    fn render_dirty_repos_strip(
+        &self,
+        _state: &CodeReviewState,
+        _selected_repo_path: &LocalOrRemotePath,
+        _appearance: &Appearance,
+        _app: &AppContext,
+    ) -> Option<Box<dyn Element>> {
+        None
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn render_dirty_repos_strip(
+        &self,
+        state: &CodeReviewState,
+        selected_repo_path: &LocalOrRemotePath,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Option<Box<dyn Element>> {
+        let pane_group_id = self.active_pane_group.as_ref()?.id();
+        let summary = self
+            .working_directories_model
+            .as_ref(app)
+            .aggregated_diff_summary_for_pane_group(pane_group_id, app)?;
+        if summary.dirty_repos.len() < 2 {
+            return None;
+        }
+
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let selected_bg = theme.surface_2();
+        let hover_bg = theme.surface_2();
+        let border_color = theme.outline();
+        let selected_border_color = theme.accent();
+        let active_text_color = theme.main_text_color(selected_bg);
+        let inactive_text_color = theme.sub_text_color(bg);
+        let font_family = appearance.ui_font_family();
+        let font_size = (appearance.ui_font_size() - 1.).max(11.);
+        let added_color = add_color(appearance);
+        let removed_color = remove_color(appearance);
+
+        let base_names: HashMap<LocalOrRemotePath, String> = state
+            .available_repos
+            .iter()
+            .map(|repo_path| (repo_path.clone(), display_name_with_host(repo_path, app)))
+            .collect();
+        let disambiguated_names = disambiguate_repo_names(&state.available_repos, &base_names);
+
+        let mut pills: Vec<Box<dyn Element>> = Vec::with_capacity(summary.dirty_repos.len());
+        for entry in summary.dirty_repos {
+            let Some(mouse_state) = state.repo_pill_mouse_states.get(&entry.repo_path).cloned()
+            else {
+                continue;
+            };
+            let is_selected = &entry.repo_path == selected_repo_path;
+            let repo_name = disambiguated_names
+                .get(&entry.repo_path)
+                .cloned()
+                .unwrap_or_else(|| display_name_with_host(&entry.repo_path, app));
+            let changes = entry.changes;
+            let repo_path = entry.repo_path;
+
+            let pill = Hoverable::new(mouse_state, move |hover_state| {
+                let is_hovered = hover_state.is_hovered();
+                let mut content = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
+                content.add_child(
+                    Text::new_inline(repo_name.clone(), font_family, font_size)
+                        .with_color(if is_selected {
+                            active_text_color.into()
+                        } else {
+                            inactive_text_color.into()
+                        })
+                        .with_style(Properties::default().weight(if is_selected {
+                            Weight::Semibold
+                        } else {
+                            Weight::Medium
+                        }))
+                        .finish(),
+                );
+
+                if changes.lines_added > 0 || changes.lines_removed > 0 {
+                    content.add_child(
+                        Container::new(
+                            Text::new_inline(
+                                format!("+{}", changes.lines_added),
+                                font_family,
+                                font_size,
+                            )
+                            .with_color(added_color)
+                            .with_style(Properties::default().weight(Weight::Semibold))
+                            .finish(),
+                        )
+                        .with_margin_left(5.)
+                        .finish(),
+                    );
+                    content.add_child(
+                        Container::new(
+                            Text::new_inline(
+                                format!("-{}", changes.lines_removed),
+                                font_family,
+                                font_size,
+                            )
+                            .with_color(removed_color)
+                            .with_style(Properties::default().weight(Weight::Semibold))
+                            .finish(),
+                        )
+                        .with_margin_left(3.)
+                        .finish(),
+                    );
+                } else if changes.files_changed > 0 {
+                    let files_label = if changes.files_changed == 1 {
+                        "1 file".to_string()
+                    } else {
+                        format!("{} files", changes.files_changed)
+                    };
+                    content.add_child(
+                        Container::new(
+                            Text::new_inline(files_label, font_family, font_size)
+                                .with_color(inactive_text_color.into())
+                                .finish(),
+                        )
+                        .with_margin_left(5.)
+                        .finish(),
+                    );
+                }
+
+                let mut container = Container::new(content.finish())
+                    .with_padding_left(7.)
+                    .with_padding_right(7.)
+                    .with_padding_top(2.5)
+                    .with_padding_bottom(2.5)
+                    .with_corner_radius(CornerRadius::with_all(Radius::Pixels(4.)))
+                    .with_border(Border::all(1.).with_border_fill(if is_selected {
+                        selected_border_color
+                    } else {
+                        border_color
+                    }));
+                if is_selected {
+                    container = container.with_background(selected_bg);
+                } else if is_hovered {
+                    container = container.with_background(hover_bg);
+                }
+                container.finish()
+            })
+            .on_click(move |ctx, _, _| {
+                ctx.dispatch_typed_action(RightPanelAction::SelectRepo {
+                    repo_path: repo_path.clone(),
+                    from_dropdown: false,
+                });
+            })
+            .with_cursor(Cursor::PointingHand)
+            .finish();
+
+            pills.push(pill);
+        }
+
+        if pills.len() < 2 {
+            return None;
+        }
+
+        let mut wrap = Wrap::row()
+            .with_spacing(6.)
+            .with_run_spacing(4.)
+            .with_cross_axis_alignment(CrossAxisAlignment::Center);
+        wrap.extend(pills);
+
+        Some(
+            Container::new(wrap.finish())
+                .with_padding_left(CONTENT_LEFT_MARGIN)
+                .with_padding_right(CONTENT_RIGHT_MARGIN)
+                .with_padding_top(4.)
+                .with_padding_bottom(6.)
+                .with_border(Border::bottom(1.0).with_border_fill(border_color))
+                .finish(),
+        )
     }
 
     #[cfg_attr(not(feature = "local_fs"), allow(dead_code))]
@@ -2587,10 +3020,13 @@ impl RightPanelView {
                     (LocalOrRemotePath::Local(repo_path), _) => {
                         match active_session_path.as_ref() {
                             Some(cwd)
-                                if canonicalize(cwd)
-                                    .as_deref()
-                                    .unwrap_or(cwd)
-                                    .starts_with(repo_path) => {}
+                                if {
+                                    let canonical_cwd =
+                                        canonicalize(cwd).unwrap_or_else(|_| cwd.clone());
+                                    canonical_cwd.starts_with(repo_path)
+                                        || (canonical_cwd.parent().is_some()
+                                            && repo_path.starts_with(&canonical_cwd))
+                                } => {}
                             Some(_) => unavailable_reasons
                                 .push(ReviewTerminalUnavailableReason::SessionOutsideSelectedRepo),
                             None => unavailable_reasons
@@ -2997,9 +3433,11 @@ impl TypedActionView for RightPanelView {
                 if let Some(state) = &mut self.code_review_state {
                     // Don't update dropdown when selection comes from dropdown itself
                     let should_update_dropdown = !from_dropdown;
+                    let working_directories_model = self.working_directories_model.clone();
                     state.set_selected_repo_internal(
                         repo_path.clone(),
                         should_update_dropdown,
+                        &working_directories_model,
                         ctx,
                     );
                     self.ensure_code_review_view_exists(repo_path, ctx);

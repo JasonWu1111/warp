@@ -3129,6 +3129,23 @@ impl Workspace {
 
         let working_directories_model =
             ctx.add_model(|_| pane_group::WorkingDirectoriesModel::new());
+        ctx.subscribe_to_model(&working_directories_model, |me, _, event, ctx| {
+            let pane_group_id = match event {
+                pane_group::WorkingDirectoriesEvent::RepositoriesChanged {
+                    pane_group_id, ..
+                }
+                | pane_group::WorkingDirectoriesEvent::RepoStatsChanged { pane_group_id } => {
+                    Some(*pane_group_id)
+                }
+                pane_group::WorkingDirectoriesEvent::DirectoriesChanged { .. }
+                | pane_group::WorkingDirectoriesEvent::FocusedRepoChanged { .. } => None,
+            };
+            if let Some(pane_group_id) = pane_group_id
+                && me.active_tab_pane_group().id() == pane_group_id
+            {
+                ctx.notify();
+            }
+        });
 
         let left_panel_views = Self::compute_left_panel_views(ctx);
 
@@ -10107,28 +10124,46 @@ impl Workspace {
             pane_group_handle.read(ctx, |pg, _| (pg.right_panel_open, pg.right_panel_mode));
         let target_open_state = !is_open || current_mode != RightPanelMode::CodeReview;
 
+        let pane_group_id = pane_group_handle.id();
         // Read repo_path and preferred session from pane group (immutable context).
-        let read_result = pane_group_handle.read(ctx, |pane_group, ctx| {
-            pane_group.active_session_view(ctx).map(|terminal_view| {
-                let repo_path = terminal_view.as_ref(ctx).current_repo_path().cloned();
-                let preferred_session = terminal_view.as_ref(ctx).active_block_session_id();
-                (repo_path, preferred_session)
+        let (terminal_repo_path, preferred_session) = pane_group_handle
+            .read(ctx, |pane_group, ctx| {
+                pane_group.active_session_view(ctx).map(|terminal_view| {
+                    let repo_path = terminal_view.as_ref(ctx).current_repo_path().cloned();
+                    let preferred_session = terminal_view.as_ref(ctx).active_block_session_id();
+                    (repo_path, preferred_session)
+                })
+            })
+            .unwrap_or((None, None));
+        let repo_path = terminal_repo_path
+            .or_else(|| {
+                let selected = self
+                    .right_panel_view
+                    .as_ref(ctx)
+                    .selected_repo_path()
+                    .cloned()?;
+                let is_valid = self
+                    .working_directories_model
+                    .as_ref(ctx)
+                    .most_recent_repositories_for_pane_group(pane_group_id)
+                    .is_some_and(|mut repos| repos.any(|r| r == selected));
+                is_valid.then_some(selected)
+            })
+            .or_else(|| {
+                self.working_directories_model
+                    .as_ref(ctx)
+                    .preferred_repo_for_pane_group(pane_group_id, ctx)
+            });
+        // Resolve DiffStateModel outside the read closure (needs mutable context).
+        let context = repo_path.and_then(|rp| {
+            let diff_state_model = self.working_directories_model.update(ctx, |model, ctx| {
+                model.get_or_create_diff_state_model(rp.clone(), preferred_session, ctx)
+            })?;
+            Some(CodeReviewPaneContext {
+                repo_path: Some(rp),
+                diff_state_model,
             })
         });
-        // Resolve DiffStateModel outside the read closure (needs mutable context).
-        let context = read_result.and_then(
-            |(repo_path, preferred_session): (Option<LocalOrRemotePath>, Option<SessionId>)| {
-                let diff_state_model = repo_path.as_ref().and_then(|rp| {
-                    self.working_directories_model.update(ctx, |model, ctx| {
-                        model.get_or_create_diff_state_model(rp.clone(), preferred_session, ctx)
-                    })
-                })?;
-                Some(CodeReviewPaneContext {
-                    repo_path,
-                    diff_state_model,
-                })
-            },
-        );
 
         #[cfg(feature = "local_fs")]
         if is_open && current_mode == RightPanelMode::FileViewer {
@@ -21238,11 +21273,23 @@ impl Workspace {
 
         let show_diff_stats = *TabSettings::as_ref(ctx).show_code_review_diff_stats;
 
+        let active_pane_group = self.active_tab_pane_group();
+        let diff_summary = self
+            .working_directories_model
+            .as_ref(ctx)
+            .aggregated_diff_summary_for_pane_group(active_pane_group.id(), ctx);
+        let dirty_repo_count = diff_summary.as_ref().map_or(0, |s| s.dirty_repos.len());
+
         let line_changes = if show_diff_stats {
-            self.active_tab_pane_group()
-                .as_ref(ctx)
-                .active_session_view(ctx)
-                .and_then(|tv| tv.as_ref(ctx).current_diff_line_changes(ctx))
+            diff_summary
+                .as_ref()
+                .map(|summary| summary.total.clone())
+                .or_else(|| {
+                    active_pane_group
+                        .as_ref(ctx)
+                        .active_session_view(ctx)
+                        .and_then(|tv| tv.as_ref(ctx).current_diff_line_changes(ctx))
+                })
                 .filter(|lc| {
                     // Only show the stat badge when there are actual line-level changes
                     // (files_changed alone, e.g. mode-only changes, is not surfaced here).
@@ -21258,6 +21305,23 @@ impl Workspace {
         row.add_child(icon);
 
         if let Some(lc) = line_changes {
+            if dirty_repo_count > 1 {
+                row.add_child(
+                    Container::new(
+                        Text::new_inline(
+                            format!("{dirty_repo_count} repos"),
+                            appearance.ui_font_family(),
+                            11.,
+                        )
+                        .with_color(theme.sub_text_color(theme.background()).into())
+                        .with_style(Properties::default().weight(Weight::Medium))
+                        .finish(),
+                    )
+                    .with_margin_left(4.)
+                    .with_margin_right(2.)
+                    .finish(),
+                );
+            }
             let stat = |value: u32, prefix: &str, color: ColorU| -> Box<dyn Element> {
                 Container::new(
                     Text::new_inline(format!("{prefix}{value}"), appearance.ui_font_family(), 12.)
@@ -21326,12 +21390,27 @@ impl Workspace {
         let hoverable = if disable {
             button.build().disable()
         } else {
-            button
-                .with_tooltip(self.render_tab_bar_icon_button_tooltip(
+            let keybinding = keybinding_name_to_display_string("workspace:toggle_right_panel", ctx);
+            let tooltip_fn: Box<dyn FnOnce() -> Box<dyn Element>> = if let Some(summary) =
+                diff_summary.as_ref()
+                && summary.dirty_repos.len() > 1
+            {
+                let tooltip_text = right_panel::format_multi_repo_diff_tooltip(
+                    &summary.dirty_repos,
+                    keybinding.as_deref(),
+                    ctx,
+                );
+                let ui_builder = appearance.ui_builder().clone();
+                Box::new(move || ui_builder.tool_tip(tooltip_text).build().finish())
+            } else {
+                self.render_tab_bar_icon_button_tooltip(
                     appearance,
                     "Code review panel".to_string(),
-                    keybinding_name_to_display_string("workspace:toggle_right_panel", ctx),
-                ))
+                    keybinding,
+                )
+            };
+            button
+                .with_tooltip(tooltip_fn)
                 .build()
                 .on_click(move |ctx, _, _| {
                     ctx.dispatch_typed_action(WorkspaceAction::ToggleRightPanel);
@@ -25407,6 +25486,11 @@ impl TypedActionView for Workspace {
                             })
                     });
                     if let Some((repo_path, preferred_session)) = read_result {
+                        let repo_path = repo_path.or_else(|| {
+                            self.working_directories_model
+                                .as_ref(ctx)
+                                .preferred_repo_for_pane_group(pane_group_handle.id(), ctx)
+                        });
                         let diff_state_model = repo_path.as_ref().and_then(|rp| {
                             self.working_directories_model.update(ctx, |model, ctx| {
                                 model.get_or_create_diff_state_model(
