@@ -489,6 +489,14 @@ miniz_oxide.opt-level = 3
 inherits = "release"
 lto = "thin"
 
+# Lightweight release profile for personal OSS bundles: retains ThinLTO while
+# stripping symbol tables and skipping DWARF/dSYM generation.
+[profile.release-oss]
+inherits = "release-lto"
+debug = 0
+split-debuginfo = "off"
+strip = "symbols"
+
 # Fast local release profile for personal builds: skips ThinLTO, DWARF debuginfo,
 # and dsymutil packing while retaining incremental compilation.
 [profile.release-fast]
@@ -497,6 +505,7 @@ opt-level = 2
 lto = false
 debug = 0
 split-debuginfo = "off"
+strip = "symbols"
 incremental = true
 
 # A shorthand profile for `release-lto`.

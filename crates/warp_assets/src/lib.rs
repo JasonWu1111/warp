@@ -15,6 +15,9 @@ use warpui_core::AssetProvider;
 // embedded asset set to keep the CLI binary small — mirroring the carve-out
 // already applied for the WASM target above.
 #[cfg_attr(feature = "standalone", exclude = "async/**")]
+// Lite builds hide onboarding and marketing modals, so omit `async/png/` artwork while retaining
+// `async/jpg/` theme backgrounds.
+#[cfg_attr(feature = "lite_assets", exclude = "async/png/**")]
 pub struct Assets;
 
 impl AssetProvider for Assets {
@@ -37,5 +40,28 @@ mod tests {
     #[test]
     fn embeds_trae_icon() {
         assert!(Assets.get("bundled/svg/trae.svg").is_ok());
+    }
+
+    #[cfg(not(feature = "standalone"))]
+    #[test]
+    fn embeds_theme_background() {
+        assert!(Assets.get("async/jpg/phenomenon_bg.jpg").is_ok());
+    }
+
+    #[cfg(feature = "lite_assets")]
+    #[test]
+    fn excludes_async_pngs_in_lite_assets_mode() {
+        assert!(Assets.get("async/png/Trial-Image.png").is_err());
+        assert!(
+            Assets
+                .get("async/png/onboarding/onboarding_bg.png")
+                .is_err()
+        );
+    }
+
+    #[cfg(not(any(feature = "lite_assets", feature = "standalone")))]
+    #[test]
+    fn embeds_async_pngs_by_default() {
+        assert!(Assets.get("async/png/Trial-Image.png").is_ok());
     }
 }

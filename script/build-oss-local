@@ -51,10 +51,10 @@ fi
 
 if [ "$PROFILE" = "dev" ]; then
   PROFILE_DIR="debug"
-  FEATURES="gui"
+  FEATURES="gui,lite_assets"
 else
   PROFILE_DIR="$PROFILE"
-  FEATURES="gui,release_bundle,extern_plist"
+  FEATURES="gui,release_bundle,extern_plist,lite_assets"
 fi
 
 WARP_APP_PATH="${TARGET_DIR}/${PROFILE_DIR}/bundle/osx/WarpOss.app"
