@@ -33,4 +33,9 @@ mod tests {
     fn embeds_file_search_icon() {
         assert!(Assets.get("bundled/svg/file-search.svg").is_ok());
     }
+
+    #[test]
+    fn embeds_trae_icon() {
+        assert!(Assets.get("bundled/svg/trae.svg").is_ok());
+    }
 }

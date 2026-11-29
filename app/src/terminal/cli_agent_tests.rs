@@ -271,6 +271,8 @@ fn test_detect_known_agents() {
                 ("omp", CLIAgent::OhMyPi),
                 ("grok", CLIAgent::Grok),
                 ("muse", CLIAgent::Muse),
+                ("traecli", CLIAgent::Trae),
+                ("trae-cli", CLIAgent::Trae),
                 ("warp", CLIAgent::WarpTui),
                 ("warp-dev", CLIAgent::WarpTui),
                 ("./script/run-tui", CLIAgent::WarpTui),
@@ -439,6 +441,23 @@ fn test_muse_public_configuration() {
             SkillProvider::Claude,
             SkillProvider::Codex,
         ]
+    );
+}
+
+#[test]
+fn test_trae_public_configuration() {
+    assert_eq!(CLIAgent::Trae.command_prefix(), "traecli");
+    assert_eq!(CLIAgent::Trae.display_name(), "TRAE CLI");
+    assert_eq!(CLIAgent::Trae.skill_command_prefix(), "/");
+    assert_eq!(CLIAgent::Trae.icon(), Some(Icon::TraeLogo));
+    assert_eq!(
+        CLIAgent::Trae.brand_color(),
+        Some(ColorU::new(50, 240, 140, 255))
+    );
+    assert_eq!(CLIAgent::Trae.brand_icon_color(), ColorU::new(0, 0, 0, 255));
+    assert_eq!(
+        CLIAgent::Trae.supported_skill_providers(),
+        &[SkillProvider::Agents]
     );
 }
 

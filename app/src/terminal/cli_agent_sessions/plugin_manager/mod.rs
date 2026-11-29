@@ -302,6 +302,7 @@ pub(crate) fn plugin_manager_for_with_shell(
         | CLIAgent::Goose
         | CLIAgent::Vibe
         | CLIAgent::Antigravity
+        | CLIAgent::Trae
         | CLIAgent::WarpTui
         | CLIAgent::Unknown => None,
     }

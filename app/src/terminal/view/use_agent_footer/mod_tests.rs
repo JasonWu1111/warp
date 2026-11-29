@@ -461,6 +461,14 @@ fn test_rich_input_submit_strategy_for_antigravity() {
     );
 }
 
+#[test]
+fn test_rich_input_submit_strategy_for_trae() {
+    assert_eq!(
+        rich_input_submit_strategy(CLIAgent::Trae),
+        RichInputSubmitStrategy::DelayedEnter
+    );
+}
+
 /// Hermes interprets embedded newlines as submit actions when text is written
 /// directly. Bracketed paste preserves them as part of one input payload.
 #[test]

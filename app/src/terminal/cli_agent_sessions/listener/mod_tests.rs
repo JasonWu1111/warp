@@ -422,3 +422,25 @@ fn antigravity_notifications_are_supported() {
     assert_eq!(parsed_prompt_req.event, CLIAgentEventType::NeedsInput);
     assert!(handler.handle_event(parsed_prompt_req).is_some());
 }
+
+#[test]
+fn trae_notifications_are_supported() {
+    assert!(is_agent_supported(&CLIAgent::Trae));
+    let mut handler = create_handler(&CLIAgent::Trae).expect("should create handler");
+
+    let start_body = r#"{"v":1,"agent":"traecli","event":"session_start"}"#;
+    let parsed_start = handler
+        .try_parse(Some(CLI_AGENT_NOTIFICATION_SENTINEL), start_body, false)
+        .expect("should successfully parse session_start payload");
+    assert_eq!(parsed_start.agent, CLIAgent::Trae);
+    assert_eq!(parsed_start.event, CLIAgentEventType::SessionStart);
+    assert!(handler.handle_event(parsed_start).is_none());
+
+    let stop_body = r#"{"v":1,"agent":"trae-cli","event":"stop","session_id":"trae-123"}"#;
+    let parsed_stop = handler
+        .try_parse(Some(CLI_AGENT_NOTIFICATION_SENTINEL), stop_body, false)
+        .expect("should successfully parse stop payload");
+    assert_eq!(parsed_stop.agent, CLIAgent::Trae);
+    assert_eq!(parsed_stop.event, CLIAgentEventType::Stop);
+    assert!(handler.handle_event(parsed_stop).is_some());
+}
