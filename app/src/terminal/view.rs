@@ -2005,6 +2005,9 @@ pub enum Event {
         target: FileTarget,
         line_col: Option<LineAndColumnArg>,
     },
+    OpenUrlInDrawer {
+        url: String,
+    },
     /// Emitted when a file in the file tree is renamed.
     #[cfg(feature = "local_fs")]
     FileRenamed {
@@ -19472,7 +19475,7 @@ impl TerminalView {
                     .lock()
                     .link_at_range(url, RespectObfuscatedSecrets::No);
                 ctx.notify();
-                ctx.open_url(&uri);
+                self.open_terminal_url(&uri, ctx);
             }
             GridHighlightedLink::Hyperlink { link, uri } if link.contains(position) => {
                 self.open_hyperlink_uri(uri, ctx);
@@ -19486,6 +19489,19 @@ impl TerminalView {
         }
     }
 
+    pub(super) fn open_terminal_url(&self, uri: &str, ctx: &mut ViewContext<Self>) {
+        if crate::workspace::view::right_panel::is_http_or_https_url(uri)
+            && *GeneralSettings::as_ref(ctx).open_links_in_drawer
+            && ctx.supports_embedded_webview(ctx.window_id())
+        {
+            ctx.emit(Event::OpenUrlInDrawer {
+                url: uri.to_string(),
+            });
+        } else {
+            ctx.open_url(uri);
+        }
+    }
+
     /// Open an OSC 8 hyperlink URI. The URI comes from untrusted terminal
     /// output, so it is only opened if it parses as a URL.
     fn open_hyperlink_uri(&self, uri: &str, ctx: &mut ViewContext<Self>) {
@@ -19493,7 +19509,7 @@ impl TerminalView {
             return;
         }
         ctx.notify();
-        ctx.open_url(uri);
+        self.open_terminal_url(uri, ctx);
     }
 
     fn middle_click_on_grid(

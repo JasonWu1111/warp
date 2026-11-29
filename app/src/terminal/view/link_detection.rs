@@ -515,7 +515,7 @@ impl super::TerminalView {
                     .model
                     .lock()
                     .link_at_range(url, RespectObfuscatedSecrets::No);
-                ctx.open_url(&uri);
+                self.open_terminal_url(&uri, ctx);
             }
             GridHighlightedLink::Hyperlink { uri, .. } => {
                 self.open_hyperlink_uri(uri, ctx);
@@ -551,7 +551,7 @@ impl super::TerminalView {
                 }
             }
             RichContentLink::Url(url) => {
-                ctx.open_url(url);
+                self.open_terminal_url(url, ctx);
             }
         };
     }

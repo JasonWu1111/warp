@@ -368,6 +368,7 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
     // being created and positioned under the cursor.
     BOOL _suppressFrameConstraintsDuringDrag;
     BOOL _leftMouseDownStartedInNativeWindowChrome;
+    BOOL _leftMouseDownStartedInEmbeddedSubview;
 }
 
 @synthesize testMode;
@@ -467,16 +468,28 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
     return NO;
 }
 
+- (BOOL)eventHitsEmbeddedSubview:(NSEvent *)event {
+    NSView *contentView = self.contentView;
+    if (!contentView || !contentView.superview) return NO;
+    NSPoint pointInSuperview = [contentView.superview convertPoint:event.locationInWindow
+                                                          fromView:nil];
+    NSView *hitView = [contentView hitTest:pointInSuperview];
+    return hitView != nil && hitView != contentView;
+}
+
 - (void)sendEvent:(NSEvent *)event {
     switch (event.type) {
         case NSEventTypeLeftMouseDown: {
             NSButton *windowButton = [self standardWindowButtonAtEvent:event];
             if (windowButton) {
                 _leftMouseDownStartedInNativeWindowChrome = YES;
+                _leftMouseDownStartedInEmbeddedSubview = NO;
                 [super sendEvent:event];
                 break;
             }
             _leftMouseDownStartedInNativeWindowChrome = [self eventIsOverResizeEdge:event];
+            _leftMouseDownStartedInEmbeddedSubview =
+                !_leftMouseDownStartedInNativeWindowChrome && [self eventHitsEmbeddedSubview:event];
             [super sendEvent:event];
             break;
         }
@@ -488,9 +501,12 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
         // (https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/EventOverview/EventArchitecture/EventArchitecture.html),
         // but it's unclear how or why the events get redirected.
         // This breaks drag-and-drop for panes and tabs (see CLD-2581), so we work around it with
-        // custom dispatching.
+        // custom dispatching. Embedded native subviews (e.g. WKWebView) must still receive normal
+        // AppKit mouseUp/mouseDragged dispatch so clicks and text selection work.
         case NSEventTypeLeftMouseUp:
-            if (@available(macOS 27, *)) {
+            if (_leftMouseDownStartedInEmbeddedSubview) {
+                [super sendEvent:event];
+            } else if (@available(macOS 27, *)) {
                 if (_leftMouseDownStartedInNativeWindowChrome) {
                     [super sendEvent:event];
                 } else {
@@ -500,9 +516,12 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
                 [self.contentView mouseUp:event];
             }
             _leftMouseDownStartedInNativeWindowChrome = NO;
+            _leftMouseDownStartedInEmbeddedSubview = NO;
             break;
         case NSEventTypeLeftMouseDragged:
-            if (@available(macOS 27, *)) {
+            if (_leftMouseDownStartedInEmbeddedSubview) {
+                [super sendEvent:event];
+            } else if (@available(macOS 27, *)) {
                 if (_leftMouseDownStartedInNativeWindowChrome) {
                     [super sendEvent:event];
                 } else {
@@ -518,7 +537,11 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
         // locally, though it is unclear why. This breaks the right-click context menu for tabs on
         // local builds, so we propagate the RightMouseDown event manually.
         case NSEventTypeRightMouseDown:
-            [self.contentView rightMouseDown:event];
+            if ([self eventHitsEmbeddedSubview:event]) {
+                [super sendEvent:event];
+            } else {
+                [self.contentView rightMouseDown:event];
+            }
             break;
         default:
             [super sendEvent:event];
@@ -540,6 +563,14 @@ void init_warp_nswindow(NSWindow<WarpWindowProtocol> *window, bool testMode, boo
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    // Let embedded native subviews (e.g. WKWebView) handle standard shortcuts like Cmd+C/V/A when
+    // focused instead of routing them to Warp's terminal keybindings.
+    NSResponder *responder = self.firstResponder;
+    if ([responder isKindOfClass:[NSView class]] && responder != self.contentView &&
+        [(NSView *)responder isDescendantOf:self.contentView]) {
+        return [super performKeyEquivalent:event];
+    }
+
     // We need to bypass the default performKeyEquivalent implementation which, in the case of
     // having keybinding conflicts with MacOS itself, yields priority to the OS.
     if ([event type] == NSEventTypeKeyDown) {

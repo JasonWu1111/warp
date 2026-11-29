@@ -461,6 +461,15 @@ pub enum FullscreenState {
     Maximized = 2,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WebViewState {
+    pub url: String,
+    pub title: String,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+}
+
 pub trait Window: 'static + WindowContext + std::any::Any {
     fn minimize(&self);
     fn toggle_maximized(&self);
@@ -475,6 +484,19 @@ pub trait Window: 'static + WindowContext + std::any::Any {
     fn supports_transparency(&self) -> bool;
     fn graphics_backend(&self) -> GraphicsBackend;
     fn supported_backends(&self) -> Vec<GraphicsBackend>;
+
+    fn supports_embedded_webview(&self) -> bool {
+        false
+    }
+    fn webview_load_url(&self, _webview_id: u64, _url: &str) {}
+    fn webview_go_back(&self, _webview_id: u64) {}
+    fn webview_go_forward(&self, _webview_id: u64) {}
+    fn webview_reload(&self, _webview_id: u64) {}
+    fn webview_destroy(&self, _webview_id: u64) {}
+    fn webview_state(&self, _webview_id: u64) -> WebViewState {
+        WebViewState::default()
+    }
+    fn set_webview_state_changed_callback(&self, _callback: Box<dyn Fn()>) {}
 
     fn as_ctx(&self) -> &dyn WindowContext;
     fn callbacks(&self) -> &WindowCallbacks;

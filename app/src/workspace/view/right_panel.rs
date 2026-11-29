@@ -9,10 +9,11 @@ use warp_core::features::FeatureFlag;
 use warp_core::ui::Icon;
 use warp_errors::report_error;
 use warp_util::path::LineAndColumnArg;
+use warpui::clipboard::ClipboardContent;
 use warpui::elements::{
     Border, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container, CornerRadius,
     CrossAxisAlignment, DispatchEventResult, DragBarSide, DropShadow, Element, Empty, EventHandler,
-    Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, ParentElement,
+    Flex, MainAxisAlignment, MainAxisSize, MouseStateHandle, NativeWebViewSurface, ParentElement,
     PositionedElementAnchor, Radius, Rect, Resizable, ResizableStateHandle, Shrinkable, Text,
     resizable_state_handle,
 };
@@ -22,7 +23,7 @@ use warpui::platform::Cursor;
 use warpui::ui_components::components::UiComponent;
 use warpui::{
     AppContext, Entity, EntityId, ModelHandle, SingletonEntity, TypedActionView, View, ViewContext,
-    ViewHandle, WeakViewHandle,
+    ViewHandle, WeakViewHandle, WindowId,
 };
 
 use crate::ai::agent::AgentReviewCommentBatch;
@@ -416,6 +417,19 @@ pub enum RightPanelMode {
     #[default]
     CodeReview,
     FileViewer,
+    WebBrowser,
+}
+
+/// Returns true for `http://` and `https://` URLs eligible to open in the embedded browser drawer.
+pub fn is_http_or_https_url(url: &str) -> bool {
+    url::Url::parse(url)
+        .ok()
+        .is_some_and(|parsed| matches!(parsed.scheme(), "http" | "https"))
+}
+
+struct DrawerWebState {
+    webview_id: u64,
+    initial_url: String,
 }
 
 /// Whether [`RightPanelView`] floats over the active tab without resizing the terminal
@@ -479,6 +493,7 @@ enum PendingDrawerAction {
         repo_path: Option<LocalOrRemotePath>,
         diff_state_model: ModelHandle<DiffStateModel>,
     },
+    SwitchToWebUrl(String),
 }
 
 #[cfg(feature = "local_fs")]
@@ -544,6 +559,11 @@ pub enum RightPanelAction {
     ToggleMaximize,
     ToggleDisplayMode,
     ClosePanel,
+    WebGoBack,
+    WebGoForward,
+    WebReload,
+    WebCopyUrl,
+    WebOpenExternal,
     #[cfg(feature = "local_fs")]
     ResolvePendingDrawerSave,
     #[cfg(feature = "local_fs")]
@@ -578,9 +598,15 @@ pub enum RightPanelEvent {
 }
 
 pub struct RightPanelView {
+    window_id: WindowId,
     resizable_state_handle: ResizableStateHandle,
     close_button_mouse_state: MouseStateHandle,
     file_navigation_button_mouse_state: MouseStateHandle,
+    web_back_button_mouse_state: MouseStateHandle,
+    web_forward_button_mouse_state: MouseStateHandle,
+    web_reload_button_mouse_state: MouseStateHandle,
+    web_copy_url_button_mouse_state: MouseStateHandle,
+    web_open_external_button_mouse_state: MouseStateHandle,
     #[cfg(feature = "local_fs")]
     open_repository_button: ViewHandle<ActionButton>,
     pub active_pane_group: Option<ViewHandle<PaneGroup>>,
@@ -594,6 +620,8 @@ pub struct RightPanelView {
     code_review_session_env: Option<CodeReviewSessionEnv>,
     #[cfg(feature = "local_fs")]
     drawer_files: HashMap<EntityId, DrawerFileState>,
+    next_webview_id: u64,
+    drawer_webs: HashMap<EntityId, DrawerWebState>,
     #[cfg(feature = "local_fs")]
     pending_save_button: ViewHandle<ActionButton>,
     #[cfg(feature = "local_fs")]
@@ -706,10 +734,28 @@ impl RightPanelView {
                 })
         });
 
+        let window_id = ctx.window_id();
+        if ctx.supports_embedded_webview(window_id) {
+            let (tx, rx) = futures::channel::mpsc::unbounded::<()>();
+            ctx.set_webview_state_changed_callback(
+                window_id,
+                Box::new(move || {
+                    let _ = tx.unbounded_send(());
+                }),
+            );
+            let _ = ctx.spawn_stream_local(rx, |_me, (), ctx| ctx.notify(), |_me, _ctx| {});
+        }
+
         Self {
+            window_id,
             resizable_state_handle,
             close_button_mouse_state: Default::default(),
             file_navigation_button_mouse_state: Default::default(),
+            web_back_button_mouse_state: Default::default(),
+            web_forward_button_mouse_state: Default::default(),
+            web_reload_button_mouse_state: Default::default(),
+            web_copy_url_button_mouse_state: Default::default(),
+            web_open_external_button_mouse_state: Default::default(),
             #[cfg(feature = "local_fs")]
             open_repository_button,
             active_pane_group: None,
@@ -722,6 +768,8 @@ impl RightPanelView {
             code_review_session_env: None,
             #[cfg(feature = "local_fs")]
             drawer_files: HashMap::new(),
+            next_webview_id: 1,
+            drawer_webs: HashMap::new(),
             #[cfg(feature = "local_fs")]
             pending_save_button,
             #[cfg(feature = "local_fs")]
@@ -765,6 +813,74 @@ impl RightPanelView {
             .as_ref()
             .map(|pg| pg.as_ref(app).right_panel_mode)
             .unwrap_or(RightPanelMode::CodeReview)
+    }
+
+    fn active_drawer_web(&self) -> Option<&DrawerWebState> {
+        let pane_group_id = self.active_pane_group.as_ref()?.id();
+        self.drawer_webs.get(&pane_group_id)
+    }
+
+    pub fn open_url_in_drawer(
+        &mut self,
+        pane_group_id: EntityId,
+        url: String,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        #[cfg(feature = "local_fs")]
+        if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
+            && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
+            && state.has_unsaved_changes(ctx)
+        {
+            state.pending_action = Some(PendingDrawerAction::SwitchToWebUrl(url));
+            ctx.notify();
+            return false;
+        }
+
+        self.load_url_in_drawer_now(pane_group_id, url, ctx);
+        true
+    }
+
+    fn load_url_in_drawer_now(
+        &mut self,
+        pane_group_id: EntityId,
+        url: String,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        let webview_id = if let Some(existing) = self.drawer_webs.get_mut(&pane_group_id) {
+            existing.initial_url = url.clone();
+            existing.webview_id
+        } else {
+            let webview_id = self.next_webview_id;
+            self.next_webview_id = self.next_webview_id.saturating_add(1);
+            self.drawer_webs.insert(
+                pane_group_id,
+                DrawerWebState {
+                    webview_id,
+                    initial_url: url.clone(),
+                },
+            );
+            webview_id
+        };
+
+        ctx.webview_load_url(self.window_id, webview_id, &url);
+        ctx.notify();
+    }
+
+    pub fn destroy_drawer_web(&mut self, pane_group_id: EntityId, ctx: &mut ViewContext<Self>) {
+        if let Some(removed) = self.drawer_webs.remove(&pane_group_id) {
+            ctx.webview_destroy(self.window_id, removed.webview_id);
+            ctx.notify();
+        }
+    }
+
+    fn active_web_url(&self, app: &AppContext) -> Option<String> {
+        let web = self.active_drawer_web()?;
+        let live_url = app.webview_state(self.window_id, web.webview_id).url;
+        if live_url.is_empty() {
+            Some(web.initial_url.clone())
+        } else {
+            Some(live_url)
+        }
     }
 
     #[cfg(feature = "local_fs")]
@@ -1085,6 +1201,11 @@ impl RightPanelView {
                 self.clear_drawer_file(pane_group_id, ctx);
                 self.open_code_review(repo_path, diff_state_model, ctx);
                 ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::CodeReview));
+            }
+            PendingDrawerAction::SwitchToWebUrl(url) => {
+                self.clear_drawer_file(pane_group_id, ctx);
+                self.load_url_in_drawer_now(pane_group_id, url, ctx);
+                ctx.emit(RightPanelEvent::ModeChanged(RightPanelMode::WebBrowser));
             }
         }
     }
@@ -1466,6 +1587,9 @@ impl RightPanelView {
             PendingDrawerAction::SwitchToCodeReview { .. } => {
                 format!("Unsaved changes in {current_name}. Save before opening Code Review?")
             }
+            PendingDrawerAction::SwitchToWebUrl(_) => {
+                format!("Unsaved changes in {current_name}. Save before opening web page?")
+            }
         };
 
         let theme = appearance.theme();
@@ -1676,12 +1800,239 @@ impl RightPanelView {
         column.finish()
     }
 
+    fn render_web_browser_header(
+        &self,
+        web: &DrawerWebState,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let theme = appearance.theme();
+        let bg = theme.background();
+        let text_color = theme.foreground();
+        let sub_text_color = theme.sub_text_color(bg);
+        let disabled_color =
+            warp_core::ui::color::coloru_with_opacity(sub_text_color.into_solid(), 35);
+        let ui_builder = appearance.ui_builder();
+
+        let web_state = app.webview_state(self.window_id, web.webview_id);
+        let active_url = if web_state.url.is_empty() {
+            web.initial_url.clone()
+        } else {
+            web_state.url.clone()
+        };
+        let display_title = if !web_state.title.is_empty() {
+            web_state.title.clone()
+        } else {
+            url::Url::parse(&active_url)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .unwrap_or_else(|| active_url.clone())
+        };
+
+        let back_tooltip = ui_builder.tool_tip("Back".to_string()).build().finish();
+        let back_btn = icon_button_with_color(
+            appearance,
+            icons::Icon::ArrowLeft,
+            false,
+            self.web_back_button_mouse_state.clone(),
+            if web_state.can_go_back {
+                sub_text_color
+            } else {
+                disabled_color.into()
+            },
+        )
+        .with_tooltip(move || back_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebGoBack);
+        })
+        .with_cursor(if web_state.can_go_back {
+            Cursor::PointingHand
+        } else {
+            Cursor::Arrow
+        })
+        .finish();
+
+        let forward_tooltip = ui_builder.tool_tip("Forward".to_string()).build().finish();
+        let forward_btn = icon_button_with_color(
+            appearance,
+            icons::Icon::ArrowRight,
+            false,
+            self.web_forward_button_mouse_state.clone(),
+            if web_state.can_go_forward {
+                sub_text_color
+            } else {
+                disabled_color.into()
+            },
+        )
+        .with_tooltip(move || forward_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebGoForward);
+        })
+        .with_cursor(if web_state.can_go_forward {
+            Cursor::PointingHand
+        } else {
+            Cursor::Arrow
+        })
+        .finish();
+
+        let reload_tooltip = ui_builder.tool_tip("Reload".to_string()).build().finish();
+        let reload_btn = icon_button_with_color(
+            appearance,
+            icons::Icon::Refresh,
+            false,
+            self.web_reload_button_mouse_state.clone(),
+            sub_text_color,
+        )
+        .with_tooltip(move || reload_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebReload);
+        })
+        .with_cursor(Cursor::PointingHand)
+        .finish();
+
+        let copy_tooltip = ui_builder.tool_tip("Copy URL".to_string()).build().finish();
+        let copy_btn = icon_button_with_color(
+            appearance,
+            icons::Icon::Copy,
+            false,
+            self.web_copy_url_button_mouse_state.clone(),
+            sub_text_color,
+        )
+        .with_tooltip(move || copy_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebCopyUrl);
+        })
+        .with_cursor(Cursor::PointingHand)
+        .finish();
+
+        let external_tooltip = ui_builder
+            .tool_tip("Open in external browser".to_string())
+            .build()
+            .finish();
+        let external_btn = icon_button_with_color(
+            appearance,
+            icons::Icon::LinkExternal,
+            false,
+            self.web_open_external_button_mouse_state.clone(),
+            sub_text_color,
+        )
+        .with_tooltip(move || external_tooltip)
+        .build()
+        .on_click(|ctx, _, _| {
+            ctx.dispatch_typed_action(RightPanelAction::WebOpenExternal);
+        })
+        .with_cursor(Cursor::PointingHand)
+        .finish();
+
+        let mut left_section = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_main_axis_size(MainAxisSize::Max);
+        left_section.add_child(back_btn);
+        left_section.add_child(forward_btn);
+        left_section.add_child(Container::new(reload_btn).with_margin_right(6.).finish());
+        left_section.add_child(
+            Container::new(
+                Text::new_inline(
+                    display_title.clone(),
+                    appearance.ui_font_family(),
+                    appearance.ui_font_size(),
+                )
+                .with_style(Properties::default().weight(Weight::Semibold))
+                .with_color(text_color.into())
+                .finish(),
+            )
+            .with_margin_right(8.)
+            .finish(),
+        );
+
+        let secondary_label = if web_state.is_loading {
+            format!("Loading · {active_url}")
+        } else if active_url != display_title {
+            active_url
+        } else {
+            String::new()
+        };
+        if !secondary_label.is_empty() {
+            left_section.add_child(
+                Shrinkable::new(
+                    1.0,
+                    Text::new_inline(
+                        secondary_label,
+                        appearance.ui_font_family(),
+                        appearance.ui_font_size() - 1.,
+                    )
+                    .with_color(sub_text_color.into())
+                    .finish(),
+                )
+                .finish(),
+            );
+        }
+
+        let mut right_section = Vec::new();
+        right_section.push(copy_btn);
+        right_section.push(external_btn);
+        if !self.is_maximized(app) {
+            right_section.push(self.render_display_mode_button());
+        }
+        right_section.push(self.render_maximize_pane_button());
+        right_section.push(self.close_button(appearance, app));
+
+        Container::new(
+            ConstrainedBox::new(
+                Flex::row()
+                    .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_child(
+                        Clipped::new(Shrinkable::new(1.0, left_section.finish()).finish()).finish(),
+                    )
+                    .with_children(right_section)
+                    .finish(),
+            )
+            .with_height(PANE_HEADER_HEIGHT)
+            .finish(),
+        )
+        .with_border(Border::bottom(1.0).with_border_fill(theme.outline()))
+        .with_padding_left(CONTENT_LEFT_MARGIN)
+        .with_padding_right(CONTENT_RIGHT_MARGIN)
+        .finish()
+    }
+
+    fn render_web_browser_content(
+        &self,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let Some(web) = self.active_drawer_web() else {
+            let close_button = self.close_button(appearance, app);
+            return Flex::column()
+                .with_child(self.render_simple_header(close_button, app))
+                .with_child(Shrinkable::new(1.0, Empty::new().finish()).finish())
+                .finish();
+        };
+
+        let header = self.render_web_browser_header(web, appearance, app);
+        Flex::column()
+            .with_child(header)
+            .with_child(
+                Shrinkable::new(1.0, NativeWebViewSurface::new(web.webview_id).finish()).finish(),
+            )
+            .finish()
+    }
+
     fn render_panel_content(&self, app: &AppContext) -> Box<dyn Element> {
         let appearance = Appearance::as_ref(app);
 
-        #[cfg(feature = "local_fs")]
-        if self.active_panel_mode(app) == RightPanelMode::FileViewer {
-            return self.render_file_viewer_content(appearance, app);
+        match self.active_panel_mode(app) {
+            #[cfg(feature = "local_fs")]
+            RightPanelMode::FileViewer => return self.render_file_viewer_content(appearance, app),
+            #[cfg(not(feature = "local_fs"))]
+            RightPanelMode::FileViewer => {}
+            RightPanelMode::WebBrowser => return self.render_web_browser_content(appearance, app),
+            RightPanelMode::CodeReview => {}
         }
 
         let close_button = self.close_button(appearance, app);
@@ -2678,6 +3029,31 @@ impl TypedActionView for RightPanelView {
             }
             RightPanelAction::ClosePanel => {
                 self.request_close_panel(ctx);
+            }
+            RightPanelAction::WebGoBack => {
+                if let Some(web) = self.active_drawer_web() {
+                    ctx.webview_go_back(self.window_id, web.webview_id);
+                }
+            }
+            RightPanelAction::WebGoForward => {
+                if let Some(web) = self.active_drawer_web() {
+                    ctx.webview_go_forward(self.window_id, web.webview_id);
+                }
+            }
+            RightPanelAction::WebReload => {
+                if let Some(web) = self.active_drawer_web() {
+                    ctx.webview_reload(self.window_id, web.webview_id);
+                }
+            }
+            RightPanelAction::WebCopyUrl => {
+                if let Some(url) = self.active_web_url(ctx) {
+                    ctx.clipboard().write(ClipboardContent::plain_text(url));
+                }
+            }
+            RightPanelAction::WebOpenExternal => {
+                if let Some(url) = self.active_web_url(ctx) {
+                    ctx.open_url(&url);
+                }
             }
             RightPanelAction::ResolvePendingDrawerSave => {
                 let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id()) else {

@@ -1280,6 +1280,9 @@ fn handle_terminal_view_event(
                     line_col: *line_col,
                 });
             }
+            Event::OpenUrlInDrawer { url } => {
+                ctx.emit(pane_group::Event::OpenUrlInDrawer { url: url.clone() });
+            }
             Event::CopyFileToRemote { command, upload_id } => {
                 let new_pane_id = group.insert_terminal_pane(
                     Direction::Right,

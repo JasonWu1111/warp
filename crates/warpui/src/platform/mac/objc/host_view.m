@@ -219,6 +219,9 @@ void warp_marked_text_cleared(WarpHostView *);
 }
 
 - (void)mouseDown:(NSEvent *)event {
+    if (self.window && self.window.firstResponder != self) {
+        [self.window makeFirstResponder:self];
+    }
     if (self.readyForWarp) {
         BOOL eventHandled = warp_handle_view_event(self, event, NO);
         if (self->titlebarDragEnabled && !eventHandled && [self mouseInTitleBar:event]) {
@@ -246,6 +249,9 @@ void warp_marked_text_cleared(WarpHostView *);
 }
 
 - (void)rightMouseDown:(NSEvent *)event {
+    if (self.window && self.window.firstResponder != self) {
+        [self.window makeFirstResponder:self];
+    }
     if (self.readyForWarp) warp_handle_view_event(self, event, NO);
 }
 

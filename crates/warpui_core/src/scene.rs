@@ -21,6 +21,8 @@ pub struct Scene {
     active_layer_index_stack: Vec1<ZIndex>,
     layers: Vec1<Layer>,
     overlay_layers: Vec<Layer>,
+    native_webview_slot: Option<(u64, RectF)>,
+    suppress_native_webview: bool,
     #[cfg(debug_assertions)]
     /// Custom panic location, set with [`Scene::set_location_for_panic_logging`]
     panic_location: Option<&'static std::panic::Location<'static>>,
@@ -375,8 +377,26 @@ impl Scene {
             active_layer_index_stack: vec1![ZIndex::Normal(0)],
             layers: vec1![Layer::default()],
             overlay_layers: Vec::new(),
+            native_webview_slot: None,
+            suppress_native_webview: false,
             #[cfg(debug_assertions)]
             panic_location: None,
+        }
+    }
+
+    pub fn set_native_webview_slot(&mut self, id: u64, bounds: RectF) {
+        self.native_webview_slot = Some((id, bounds));
+    }
+
+    pub fn suppress_native_webview(&mut self) {
+        self.suppress_native_webview = true;
+    }
+
+    pub fn native_webview_slot(&self) -> Option<(u64, RectF)> {
+        if self.suppress_native_webview {
+            None
+        } else {
+            self.native_webview_slot
         }
     }
 

@@ -9951,6 +9951,28 @@ impl Workspace {
         ctx.notify();
     }
 
+    fn open_url_in_right_drawer(&mut self, url: String, ctx: &mut ViewContext<Self>) {
+        let pane_group = self.active_tab_pane_group().clone();
+        let pane_group_id = pane_group.id();
+        let is_maximized = pane_group.as_ref(ctx).is_right_panel_maximized;
+
+        #[cfg(feature = "local_fs")]
+        self.ensure_right_panel_default_width(&pane_group, ctx);
+
+        let opened = self.right_panel_view.update(ctx, |rp, ctx| {
+            rp.set_maximized(is_maximized, ctx);
+            rp.open_url_in_drawer(pane_group_id, url, ctx)
+        });
+        if opened {
+            pane_group.update(ctx, |pg, _| {
+                pg.right_panel_open = true;
+                pg.right_panel_mode = RightPanelMode::WebBrowser;
+            });
+            self.sync_right_file_drawer_flag(&pane_group, ctx);
+        }
+        ctx.notify();
+    }
+
     #[cfg(feature = "local_fs")]
     fn try_promote_right_drawer_file(
         &mut self,
@@ -10045,6 +10067,7 @@ impl Workspace {
                 view.close_code_review(ctx);
                 #[cfg(feature = "local_fs")]
                 view.clear_drawer_file(pane_group_id, ctx);
+                view.destroy_drawer_web(pane_group_id, ctx);
             }
         });
 
@@ -10082,7 +10105,7 @@ impl Workspace {
     ) {
         let (is_open, current_mode) =
             pane_group_handle.read(ctx, |pg, _| (pg.right_panel_open, pg.right_panel_mode));
-        let target_open_state = !is_open || current_mode == RightPanelMode::FileViewer;
+        let target_open_state = !is_open || current_mode != RightPanelMode::CodeReview;
 
         // Read repo_path and preferred session from pane group (immutable context).
         let read_result = pane_group_handle.read(ctx, |pane_group, ctx| {
@@ -10162,7 +10185,7 @@ impl Workspace {
         let (is_open, current_mode) =
             pane_group_handle.read(ctx, |pg, _| (pg.right_panel_open, pg.right_panel_mode));
         if is_open {
-            if current_mode == RightPanelMode::FileViewer {
+            if current_mode != RightPanelMode::CodeReview {
                 let switched = self.right_panel_view.update(ctx, |rp, ctx| {
                     rp.request_open_code_review(
                         context.repo_path.clone(),
@@ -12782,10 +12805,11 @@ impl Workspace {
 
         // Telemetry whenever tabs actually closed, not when confirmation dialog comes up.
         if tabs_closed {
-            #[cfg(feature = "local_fs")]
             if let Some(closed_id) = closed_tab_id {
                 self.right_panel_view.update(ctx, |rp, ctx| {
+                    #[cfg(feature = "local_fs")]
                     rp.clear_drawer_file(closed_id, ctx);
+                    rp.destroy_drawer_web(closed_id, ctx);
                 });
             }
             if closed_tab_id.is_some() && closed_tab_id == self.feature_intro_tab_pane_group_id {
@@ -17678,6 +17702,9 @@ impl Workspace {
                     },
                     ctx,
                 );
+            }
+            pane_group::Event::OpenUrlInDrawer { url } => {
+                self.open_url_in_right_drawer(url.clone(), ctx);
             }
             #[cfg(feature = "local_fs")]
             pane_group::Event::FileRenamed { old_path, new_path } => {
@@ -23384,7 +23411,7 @@ impl Workspace {
         pane_group.right_panel_open
             && !pane_group.is_right_panel_maximized
             && self.right_panel_view.as_ref(app).display_mode() == RightDrawerDisplayMode::Overlay
-            && (pane_group.right_panel_mode == RightPanelMode::FileViewer
+            && (pane_group.right_panel_mode != RightPanelMode::CodeReview
                 || HeaderToolbarItemKind::CodeReview.is_supported(app))
     }
 
@@ -23472,9 +23499,9 @@ impl Workspace {
         config: &HeaderToolbarChipSelection,
         app: &AppContext,
     ) -> Option<Box<dyn Element>> {
-        let allow_file_viewer_panel = matches!(item, HeaderToolbarItemKind::CodeReview)
-            && pane_group.right_panel_mode == RightPanelMode::FileViewer;
-        if (!allow_file_viewer_panel && !item.is_supported(app)) || !item.is_panel() {
+        let allow_non_review_drawer = matches!(item, HeaderToolbarItemKind::CodeReview)
+            && pane_group.right_panel_mode != RightPanelMode::CodeReview;
+        if (!allow_non_review_drawer && !item.is_supported(app)) || !item.is_panel() {
             return None;
         }
         match item {
@@ -23525,7 +23552,7 @@ impl Workspace {
         if !pane_group.right_panel_open || !pane_group.is_right_panel_maximized {
             return None;
         }
-        if pane_group.right_panel_mode != RightPanelMode::FileViewer
+        if pane_group.right_panel_mode == RightPanelMode::CodeReview
             && !HeaderToolbarItemKind::CodeReview.is_supported(app)
         {
             return None;
@@ -23727,6 +23754,9 @@ impl Workspace {
 
         if *general_settings.link_tooltip {
             context.set.insert(flags::LINK_TOOLTIP_CONTEXT_FLAG);
+        }
+        if *general_settings.open_links_in_drawer {
+            context.set.insert(flags::OPEN_LINKS_IN_DRAWER_CONTEXT_FLAG);
         }
 
         if *input_settings.completions_open_while_typing.value() {
@@ -27414,6 +27444,12 @@ impl View for Workspace {
                 );
             }
         }
+
+        let panels = if self.current_workspace_state.is_any_modal_open(app) {
+            warpui::elements::SuppressNativeWebView::new(panels).finish()
+        } else {
+            panels
+        };
 
         stack.add_child(
             Container::new(panels)

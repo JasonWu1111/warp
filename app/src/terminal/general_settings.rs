@@ -76,6 +76,16 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.link_tooltip",
         description: "Whether to show a tooltip when hovering over links.",
     },
+    open_links_in_drawer: OpenLinksInDrawer {
+        type: bool,
+        default: true,
+        supported_platforms: SupportedPlatforms::MAC,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.open_links_in_drawer",
+        description: "Whether clicking web links in the terminal opens them inside the right drawer instead of an external browser.",
+    },
     welcome_tips_features_used: WelcomeTipsFeaturesUsed {
         type: HashSet<Tip>,
         default: HashSet::new(),

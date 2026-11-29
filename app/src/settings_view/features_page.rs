@@ -83,8 +83,8 @@ use crate::terminal::alt_screen_reporting::{
     AltScreenReporting, FocusReportingEnabled, MouseReportingEnabled, ScrollReportingEnabled,
 };
 use crate::terminal::general_settings::{
-    GeneralSettings, LinkTooltip, LoginItem, QuitOnLastWindowClosed, RestoreSession,
-    ShowWarningBeforeQuitting,
+    GeneralSettings, LinkTooltip, LoginItem, OpenLinksInDrawer, QuitOnLastWindowClosed,
+    RestoreSession, ShowWarningBeforeQuitting,
 };
 use crate::terminal::input::OPEN_COMPLETIONS_KEYBINDING_NAME;
 use crate::terminal::keys_settings::{
@@ -340,6 +340,17 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
         context,
         flags::LINK_TOOLTIP_CONTEXT_FLAG,
     ));
+    toggle_binding_pairs.push(
+        ToggleSettingActionPair::new(
+            "open web links in drawer",
+            builder(SettingsAction::FeaturesPageToggle(
+                FeaturesPageAction::ToggleOpenLinksInDrawer,
+            )),
+            context,
+            flags::OPEN_LINKS_IN_DRAWER_CONTEXT_FLAG,
+        )
+        .with_enabled(|| cfg!(target_os = "macos")),
+    );
     toggle_binding_pairs.push(
         ToggleSettingActionPair::new(
             "long-running command notifications",
@@ -756,6 +767,7 @@ pub enum FeaturesPageAction {
     ToggleSshReuseControlMaster,
     ToggleSnackbar,
     ToggleLinkTooltip,
+    ToggleOpenLinksInDrawer,
     ToggleCompletionsOpenWhileTyping,
     ToggleWarpCompletions,
     ToggleNativeShellCompletions,
@@ -959,6 +971,10 @@ impl FeaturesPageAction {
             Self::ToggleLinkTooltip => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleLinkTooltip".to_string(),
                 value: to_string(*GeneralSettings::as_ref(ctx).link_tooltip),
+            },
+            Self::ToggleOpenLinksInDrawer => TelemetryEvent::FeaturesPageAction {
+                action: "ToggleOpenLinksInDrawer".to_string(),
+                value: to_string(*GeneralSettings::as_ref(ctx).open_links_in_drawer),
             },
             Self::ToggleCompletionsOpenWhileTyping => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleCompletionsOpenWhileTyping".to_string(),
@@ -1946,6 +1962,11 @@ impl TypedActionView for FeaturesPageView {
                     report_if_error!(settings.link_tooltip.toggle_and_save_value(ctx));
                 });
             }
+            ToggleOpenLinksInDrawer => {
+                GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.open_links_in_drawer.toggle_and_save_value(ctx));
+                });
+            }
             ToggleShowWarningBeforeQuitting => {
                 GeneralSettings::handle(ctx).update(ctx, |warning_settings, ctx| {
                     report_if_error!(
@@ -2795,6 +2816,12 @@ impl FeaturesPageView {
 
         general_widgets.push(Box::new(SnackbarHeaderWidget::default()));
         general_widgets.push(Box::new(LinkTooltipWidget::default()));
+        if general_settings
+            .open_links_in_drawer
+            .is_supported_on_current_platform()
+        {
+            general_widgets.push(Box::new(OpenLinksInDrawerWidget::default()));
+        }
 
         if general_settings
             .show_warning_before_quitting
@@ -4825,6 +4852,55 @@ impl SettingsWidget for LinkTooltipWidget {
                 })
                 .finish(),
             None,
+        )
+    }
+}
+
+#[derive(Default)]
+struct OpenLinksInDrawerWidget {
+    switch_state: SwitchStateHandle,
+}
+
+impl SettingsWidget for OpenLinksInDrawerWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "open web links in drawer browser webview url click"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ui_builder = appearance.ui_builder();
+        render_body_item::<FeaturesPageAction>(
+            "Open web links in drawer".into(),
+            None,
+            LocalOnlyIconState::for_setting(
+                OpenLinksInDrawer::storage_key(),
+                OpenLinksInDrawer::sync_to_cloud(),
+                &mut view
+                    .button_mouse_states
+                    .local_only_icon_tooltip_states
+                    .borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+            ui_builder
+                .switch(self.switch_state.clone())
+                .check(*GeneralSettings::as_ref(app).open_links_in_drawer)
+                .build()
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(FeaturesPageAction::ToggleOpenLinksInDrawer);
+                })
+                .finish(),
+            Some(
+                "Open HTTP/HTTPS links clicked in the terminal inside an embedded browser drawer instead of the external browser"
+                    .into(),
+            ),
         )
     }
 }

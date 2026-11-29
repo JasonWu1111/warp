@@ -271,3 +271,6 @@ plutil -insert NSPhotoLibraryUsageDescription -string "A program in Warp wants t
 
 echo "Disabling use of Liquid Glass on macOS Tahoe"
 plutil -insert UIDesignRequiresCompatibility -bool true "$WARP_PLIST_PATH"
+
+echo "Configuring App Transport Security for embedded web content"
+plutil -replace NSAppTransportSecurity -xml "<dict><key>NSAllowsLocalNetworking</key><true/><key>NSAllowsArbitraryLoadsInWebContent</key><true/></dict>" "$WARP_PLIST_PATH"

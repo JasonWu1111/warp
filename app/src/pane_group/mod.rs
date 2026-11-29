@@ -703,6 +703,9 @@ pub enum Event {
         target: FileTarget,
         line_col: Option<LineAndColumnArg>,
     },
+    OpenUrlInDrawer {
+        url: String,
+    },
     /// File was renamed in the file tree
     #[cfg(feature = "local_fs")]
     FileRenamed {

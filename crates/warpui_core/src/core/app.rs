@@ -4818,6 +4818,55 @@ impl AppContext {
         self.platform_delegate.open_url(&effective_url)
     }
 
+    pub fn supports_embedded_webview(&self, window_id: WindowId) -> bool {
+        self.windows()
+            .platform_window(window_id)
+            .is_some_and(|w| w.supports_embedded_webview())
+    }
+
+    pub fn webview_load_url(&self, window_id: WindowId, webview_id: u64, url: &str) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_load_url(webview_id, url);
+        }
+    }
+
+    pub fn webview_go_back(&self, window_id: WindowId, webview_id: u64) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_go_back(webview_id);
+        }
+    }
+
+    pub fn webview_go_forward(&self, window_id: WindowId, webview_id: u64) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_go_forward(webview_id);
+        }
+    }
+
+    pub fn webview_reload(&self, window_id: WindowId, webview_id: u64) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_reload(webview_id);
+        }
+    }
+
+    pub fn webview_destroy(&self, window_id: WindowId, webview_id: u64) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.webview_destroy(webview_id);
+        }
+    }
+
+    pub fn webview_state(&self, window_id: WindowId, webview_id: u64) -> platform::WebViewState {
+        self.windows()
+            .platform_window(window_id)
+            .map(|w| w.webview_state(webview_id))
+            .unwrap_or_default()
+    }
+
+    pub fn set_webview_state_changed_callback(&self, window_id: WindowId, callback: Box<dyn Fn()>) {
+        if let Some(window) = self.windows().platform_window(window_id) {
+            window.set_webview_state_changed_callback(callback);
+        }
+    }
+
     pub fn system_theme(&self) -> SystemTheme {
         self.platform_delegate.system_theme()
     }

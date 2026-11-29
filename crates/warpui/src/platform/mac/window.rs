@@ -1,6 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::rc::Rc;
@@ -39,9 +39,40 @@ use super::delegate::DispatchDelegate;
 use super::rendering::{self, Device, RendererManager, is_integrated_gpu};
 use super::{RectFExt as _, app};
 
+#[repr(C)]
+struct RawWarpWebViewState {
+    url: *mut c_char,
+    title: *mut c_char,
+    can_go_back: Bool,
+    can_go_forward: Bool,
+    is_loading: Bool,
+}
+
 unsafe extern "C" {
     fn screenFrame() -> NSRect;
     fn activeScreenId() -> NSUInteger;
+    fn warp_webview_host_create(host_view: *const NSView) -> *mut c_void;
+    fn warp_webview_host_destroy(host_ptr: *mut c_void);
+    fn warp_webview_load_url(host_ptr: *mut c_void, webview_id: u64, url_utf8: *const c_char);
+    fn warp_webview_sync_slot(
+        host_ptr: *mut c_void,
+        webview_id: u64,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    );
+    fn warp_webview_hide_all(host_ptr: *mut c_void);
+    fn warp_webview_destroy_instance(host_ptr: *mut c_void, webview_id: u64);
+    fn warp_webview_go_back(host_ptr: *mut c_void, webview_id: u64);
+    fn warp_webview_go_forward(host_ptr: *mut c_void, webview_id: u64);
+    fn warp_webview_reload(host_ptr: *mut c_void, webview_id: u64);
+    fn warp_webview_get_state(
+        host_ptr: *mut c_void,
+        webview_id: u64,
+        out_state: *mut RawWarpWebViewState,
+    );
+    fn warp_webview_free_state(state: *mut RawWarpWebViewState);
 }
 
 pub const WINDOW_STATE_IVAR: &str = "windowState";
@@ -481,7 +512,21 @@ pub struct WindowState {
     synthetic_drag_counter: Cell<usize>,
     executor: Rc<executor::Foreground>,
     ime_active: Cell<bool>,
+    webview_host: Cell<*mut c_void>,
+    webview_state_changed_callback: RefCell<Option<Box<dyn Fn()>>>,
     pub(super) capture_callback: RefCell<Option<FrameCaptureCallback>>,
+}
+
+impl Drop for WindowState {
+    fn drop(&mut self) {
+        let host = self.webview_host.replace(ptr::null_mut());
+        if !host.is_null() {
+            // SAFETY: `host` was allocated by `warp_webview_host_create` on the main thread.
+            unsafe {
+                warp_webview_host_destroy(host);
+            }
+        }
+    }
 }
 
 impl Window {
@@ -611,6 +656,8 @@ impl Window {
                 synthetic_drag_counter: Cell::new(0),
                 executor,
                 ime_active: Cell::new(false),
+                webview_host: Cell::new(ptr::null_mut()),
+                webview_state_changed_callback: RefCell::new(None),
                 capture_callback: RefCell::new(None),
             });
 
@@ -1018,6 +1065,38 @@ impl platform::Window for Window {
     fn set_titlebar_height(&self, height: f64) {
         self.0.set_titlebar_height(height);
     }
+
+    fn supports_embedded_webview(&self) -> bool {
+        true
+    }
+
+    fn webview_load_url(&self, webview_id: u64, url: &str) {
+        self.0.webview_load_url(webview_id, url);
+    }
+
+    fn webview_go_back(&self, webview_id: u64) {
+        self.0.webview_go_back(webview_id);
+    }
+
+    fn webview_go_forward(&self, webview_id: u64) {
+        self.0.webview_go_forward(webview_id);
+    }
+
+    fn webview_reload(&self, webview_id: u64) {
+        self.0.webview_reload(webview_id);
+    }
+
+    fn webview_destroy(&self, webview_id: u64) {
+        self.0.webview_destroy(webview_id);
+    }
+
+    fn webview_state(&self, webview_id: u64) -> platform::WebViewState {
+        self.0.webview_state(webview_id)
+    }
+
+    fn set_webview_state_changed_callback(&self, callback: Box<dyn Fn()>) {
+        *self.0.webview_state_changed_callback.borrow_mut() = Some(callback);
+    }
 }
 
 impl platform::WindowContext for Window {
@@ -1155,6 +1234,140 @@ impl WindowState {
             set_titlebar_height(self.window(), height);
         }
     }
+
+    fn ensure_webview_host(&self) -> *mut c_void {
+        let host = self.webview_host.get();
+        if !host.is_null() {
+            return host;
+        }
+        let Some(view) = self.window().contentView() else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `view` is a valid `WarpHostView` owned by `self.window()`.
+        let created = unsafe { warp_webview_host_create(Retained::as_ptr(&view)) };
+        self.webview_host.set(created);
+        created
+    }
+
+    fn sync_native_webview(&self, slot: Option<(u64, RectF)>) {
+        match slot {
+            Some((webview_id, rect)) if rect.width() > 0.0 && rect.height() > 0.0 => {
+                let host = self.ensure_webview_host();
+                if !host.is_null() {
+                    // SAFETY: `host` is a valid `WarpWebViewHost` owned by `self`.
+                    unsafe {
+                        warp_webview_sync_slot(
+                            host,
+                            webview_id,
+                            rect.origin_x() as f64,
+                            rect.origin_y() as f64,
+                            rect.width() as f64,
+                            rect.height() as f64,
+                        );
+                    }
+                }
+            }
+            _ => {
+                let host = self.webview_host.get();
+                if !host.is_null() {
+                    // SAFETY: `host` is a valid `WarpWebViewHost` owned by `self`.
+                    unsafe {
+                        warp_webview_hide_all(host);
+                    }
+                }
+            }
+        }
+    }
+
+    fn webview_load_url(&self, webview_id: u64, url: &str) {
+        let Ok(url_cstr) = CString::new(url) else {
+            return;
+        };
+        let host = self.ensure_webview_host();
+        if !host.is_null() {
+            // SAFETY: `host` and `url_cstr` are valid for the duration of the call.
+            unsafe {
+                warp_webview_load_url(host, webview_id, url_cstr.as_ptr());
+            }
+        }
+    }
+
+    fn webview_go_back(&self, webview_id: u64) {
+        let host = self.webview_host.get();
+        if !host.is_null() {
+            // SAFETY: `host` is a valid `WarpWebViewHost`.
+            unsafe {
+                warp_webview_go_back(host, webview_id);
+            }
+        }
+    }
+
+    fn webview_go_forward(&self, webview_id: u64) {
+        let host = self.webview_host.get();
+        if !host.is_null() {
+            // SAFETY: `host` is a valid `WarpWebViewHost`.
+            unsafe {
+                warp_webview_go_forward(host, webview_id);
+            }
+        }
+    }
+
+    fn webview_reload(&self, webview_id: u64) {
+        let host = self.webview_host.get();
+        if !host.is_null() {
+            // SAFETY: `host` is a valid `WarpWebViewHost`.
+            unsafe {
+                warp_webview_reload(host, webview_id);
+            }
+        }
+    }
+
+    fn webview_destroy(&self, webview_id: u64) {
+        let host = self.webview_host.get();
+        if !host.is_null() {
+            // SAFETY: `host` is a valid `WarpWebViewHost`.
+            unsafe {
+                warp_webview_destroy_instance(host, webview_id);
+            }
+        }
+    }
+
+    fn webview_state(&self, webview_id: u64) -> platform::WebViewState {
+        let host = self.webview_host.get();
+        if host.is_null() {
+            return platform::WebViewState::default();
+        }
+        let mut raw = RawWarpWebViewState {
+            url: ptr::null_mut(),
+            title: ptr::null_mut(),
+            can_go_back: Bool::NO,
+            can_go_forward: Bool::NO,
+            is_loading: Bool::NO,
+        };
+        // SAFETY: `host` and `&mut raw` are valid pointers; `warp_webview_free_state` frees duplicated strings.
+        unsafe {
+            warp_webview_get_state(host, webview_id, &mut raw);
+            let url = if raw.url.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw.url).to_string_lossy().into_owned()
+            };
+            let title = if raw.title.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(raw.title).to_string_lossy().into_owned()
+            };
+            let state = platform::WebViewState {
+                url,
+                title,
+                can_go_back: raw.can_go_back.as_bool(),
+                can_go_forward: raw.can_go_forward.as_bool(),
+                is_loading: raw.is_loading.as_bool(),
+            };
+            warp_webview_free_state(&mut raw);
+            state
+        }
+    }
 }
 
 impl platform::WindowContext for WindowState {
@@ -1185,6 +1398,7 @@ impl platform::WindowContext for WindowState {
     }
 
     fn render_scene(&self, scene: Rc<Scene>) {
+        self.sync_native_webview(scene.native_webview_slot());
         *self.next_scene.borrow_mut() = Some(scene);
         // `setNeedsDisplayAsync` is a custom WarpWindow selector.
         // SAFETY: messaging a valid window.
@@ -1388,6 +1602,25 @@ extern "C-unwind" fn warp_view_set_frame_size(this: &Object, size: NSSize, async
 }
 
 #[unsafe(no_mangle)]
+extern "C-unwind" fn warp_webview_did_update(this: &Object) {
+    // SAFETY: `this` is a valid `WarpHostView` carrying the `windowState` ivar.
+    let window = unsafe { get_window_state(this) };
+    if let Some(callback) = window.webview_state_changed_callback.borrow().as_ref() {
+        callback();
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C-unwind" fn warp_webview_log(message: *const c_char) {
+    if message.is_null() {
+        return;
+    }
+    // SAFETY: `message` is a valid NUL-terminated UTF-8 string passed from `webview.m`.
+    let message = unsafe { CStr::from_ptr(message) }.to_string_lossy();
+    log::debug!("{message}");
+}
+
+#[unsafe(no_mangle)]
 extern "C-unwind" fn warp_update_layer(this: &Object) {
     if !app::callback_dispatcher().can_borrow_mut() {
         #[cfg(debug_assertions)]
@@ -1409,6 +1642,7 @@ extern "C-unwind" fn warp_update_layer(this: &Object) {
                 let scene = app::callback_dispatcher()
                     .for_window(&Window(window.clone()))
                     .build_scene(window.as_ref());
+                window.sync_native_webview(scene.native_webview_slot());
                 *window.next_scene.borrow_mut() = Some(scene);
             }
 
