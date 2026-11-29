@@ -2,6 +2,23 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.1] - 2026-11-29
+
+### Added
+- **Local HTML & Markdown WebView preview in right drawer**:
+  - Opens local `.html` / `.htm` files inside the native macOS `WKWebView` drawer with a `Rendered | Raw` mode toggle, Back/Forward/Reload navigation, copy URL, and open-in-external-browser controls.
+  - Renders local `.md` / `.markdown` files in native `WKWebView` with GFM + raw HTML passthrough (`<div align="center">`, tables, badges, local images/GIFs via `warpx-local://`, `<details>/<summary>`, code copy buttons, relative Markdown link navigation with Back/Forward history, file hot-reload, and live WarpX theme sync).
+- **Custom uploaded background image in Settings → Appearance → Themes**:
+  - Pick any `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` image and overlay it on top of any active theme while preserving the theme's color palette.
+  - Persistently copies the selected image into `~/.warp-oss/themes/` with cache-busting naming, provides a live 0–100% opacity slider, thumbnail preview, and one-click Clear with automatic managed-file cleanup.
+- **Click-to-copy working directory & Git branch in bottom toolbar**:
+  - Clicking the working directory or Git branch chip in the CLI Agent bottom toolbar directly copies the full expanded absolute path or clean branch name (stripping ahead/behind status suffixes) with hover highlight, tooltip, and toast confirmation.
+- **Quick interactive Shell in right drawer for CLI Agent sessions**:
+  - Adds a `Shell` toolbar button (`⌘⇧J` / `Ctrl+Shift+J`) to the CLI Agent bottom toolbar left side that spawns an interactive shell in the active workspace's current working directory inside the right drawer.
+  - Clicking `Shell` again or closing the drawer terminates the shell immediately when idle, or prompts with a `Close shell?` confirmation dialog when a command or interactive TUI is currently running.
+- **Isolated `WarpX Dev.app` local dev bundle**:
+  - `./script/build-oss-local` dev builds produce `WarpX Dev.app` (`dev.warp.WarpOssDev`) with a dedicated Dev icon so local testing runs side-by-side without interfering with `/Applications/WarpX.app`.
+
 ## [0.1.0] - 2026-11-29
 
 ### Added
