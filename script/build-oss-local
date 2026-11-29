@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 #
-# Fast local macOS bundler for WarpOss.app without DMG creation, license scanning,
+# Fast local macOS bundler for WarpX.app without DMG creation, license scanning,
 # schema generation, or Keychain signing prompts.
 #
 # Usage:
 #   ./script/build-oss-local                 # Fast dev profile build (default for day-to-day verification)
 #   ./script/build-oss-local --release-fast  # Fast optimized release-fast .app build
-#   ./script/build-oss-local --open          # Launch WarpOss.app after bundling
+#   ./script/build-oss-local --open          # Launch WarpX.app after bundling
 
 set -euo pipefail
 
@@ -57,11 +57,11 @@ else
   FEATURES="gui,release_bundle,extern_plist,lite_assets"
 fi
 
-WARP_APP_PATH="${TARGET_DIR}/${PROFILE_DIR}/bundle/osx/WarpOss.app"
+WARP_APP_PATH="${TARGET_DIR}/${PROFILE_DIR}/bundle/osx/WarpX.app"
 rm -rf "$WARP_APP_PATH"
 
 pushd app > /dev/null
-echo "Bundling WarpOss.app (profile: ${PROFILE})..."
+echo "Bundling WarpX.app (profile: ${PROFILE})..."
 if [ "$PROFILE" = "dev" ]; then
   cargo bundle --format osx --bin warp-oss --features "$FEATURES"
 else
