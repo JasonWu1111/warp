@@ -1,5 +1,6 @@
 #import "webview.h"
 
+#import <Carbon/Carbon.h>
 #import <WebKit/WebKit.h>
 #import <stdlib.h>
 #import <string.h>
@@ -98,6 +99,60 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         [[NSWorkspace sharedWorkspace] openURL:url];
     }
 }
+
+static SEL warp_webview_edit_selector_for_event(NSEvent *event) {
+    if (!event || event.type != NSEventTypeKeyDown) {
+        return NULL;
+    }
+    NSEventModifierFlags flags =
+        event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagOption |
+                               NSEventModifierFlagControl | NSEventModifierFlagShift);
+    if ((flags & NSEventModifierFlagCommand) == 0 ||
+        (flags & (NSEventModifierFlagOption | NSEventModifierFlagControl)) != 0) {
+        return NULL;
+    }
+    BOOL hasShift = (flags & NSEventModifierFlagShift) != 0;
+    NSString *chars = event.charactersIgnoringModifiers.lowercaseString;
+    if (hasShift) {
+        if ([chars isEqualToString:@"z"] || event.keyCode == kVK_ANSI_Z) {
+            return @selector(redo:);
+        }
+        return NULL;
+    }
+    if ([chars isEqualToString:@"c"] || event.keyCode == kVK_ANSI_C) return @selector(copy:);
+    if ([chars isEqualToString:@"v"] || event.keyCode == kVK_ANSI_V) return @selector(paste:);
+    if ([chars isEqualToString:@"x"] || event.keyCode == kVK_ANSI_X) return @selector(cut:);
+    if ([chars isEqualToString:@"a"] || event.keyCode == kVK_ANSI_A) return @selector(selectAll:);
+    if ([chars isEqualToString:@"z"] || event.keyCode == kVK_ANSI_Z) return @selector(undo:);
+    return NULL;
+}
+
+@interface WarpWebView : WKWebView
+@end
+
+@implementation WarpWebView
+
+// Dispatch standard macOS edit shortcuts directly via the responder chain when this WebView owns
+// focus. WebKit2's async performKeyEquivalent: returns YES immediately and does not reliably
+// re-invoke Warp's custom NSMenu items for real hardware key equivalents, so handling these
+// selectors up front guarantees Cmd+C/V/X/A/Z/Shift+Z work across drawer pages, local previews,
+// and popup windows.
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (!self.isHiddenOrHasHiddenAncestor) {
+        NSResponder *responder = self.window.firstResponder;
+        BOOL isFocused = (responder == self) || ([responder isKindOfClass:[NSView class]] &&
+                                                 [(NSView *)responder isDescendantOf:self]);
+        if (isFocused) {
+            SEL action = warp_webview_edit_selector_for_event(event);
+            if (action != NULL && [NSApp sendAction:action to:nil from:self]) {
+                return YES;
+            }
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+
+@end
 
 @class WarpEmbeddedWebViewItem;
 
@@ -216,7 +271,7 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
             windowFeatures.height ? MAX(360.0, windowFeatures.height.doubleValue) : 680.0;
         NSRect frame = NSMakeRect(0.0, 0.0, width, height);
 
-        WKWebView *webView = [[WKWebView alloc] initWithFrame:frame configuration:configuration];
+        WKWebView *webView = [[WarpWebView alloc] initWithFrame:frame configuration:configuration];
         webView.navigationDelegate = self;
         webView.UIDelegate = self;
         if (@available(macOS 13.3, *)) {
@@ -359,7 +414,7 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
         [config setURLSchemeHandler:_localSchemeHandler forURLScheme:kWarpLocalScheme];
 
-        WKWebView *webView = [[WKWebView alloc] initWithFrame:NSZeroRect configuration:config];
+        WKWebView *webView = [[WarpWebView alloc] initWithFrame:NSZeroRect configuration:config];
         [config release];
         webView.navigationDelegate = self;
         webView.UIDelegate = self;

@@ -137,9 +137,6 @@ extern "C-unwind" fn warp_menu_item_needs_update(item: id, ctx: *mut c_void) {
     }
 
     let was_delegated = data.delegated_to_native_edit.replace(false);
-    if was_delegated {
-        unsafe { restore_menu_item_custom_target(item) };
-    }
 
     let props: MenuItemProperties = data.props.borrow().clone();
     let func = &data.update;
@@ -199,7 +196,7 @@ unsafe extern "C" {
     fn set_menu_item_submenu(item: id, submenu: id);
     fn make_services_menu_item() -> id;
     fn warp_is_native_webview_focused() -> Bool;
-    fn restore_menu_item_custom_target(item: id);
+    fn set_menu_item_native_edit_action(item: id, action: Sel);
 }
 
 struct StandardMenuItemProperties {
@@ -364,9 +361,6 @@ unsafe fn apply_native_edit_action(item: id, action: NativeEditAction) {
         menu_item.setKeyEquivalent(props.shortcut);
         menu_item.setKeyEquivalentModifierMask(props.modifiers);
         menu_item.setState(0 as NSControlStateValue);
-        menu_item.setTarget(None);
-        menu_item.setAction(Some(props.action));
-        menu_item.setEnabled(true);
     });
 }
 
@@ -449,15 +443,22 @@ unsafe fn make_menu_item(menu_item: MenuItem) -> id {
         match menu_item {
             MenuItem::Custom(custom_menu_item) => {
                 let props = custom_menu_item.properties;
+                let native_edit_action = custom_menu_item.native_edit_action;
                 let data = Rc::new(MenuItemData {
                     props: RefCell::new(props.clone()),
                     triggered: custom_menu_item.callback,
                     update: custom_menu_item.updater,
-                    native_edit_action: custom_menu_item.native_edit_action,
+                    native_edit_action,
                     delegated_to_native_edit: Cell::new(false),
                 });
 
                 let nsmenu_item = make_warp_custom_menu_item(MenuItemData::into_context(data));
+                if let Some(action) = native_edit_action {
+                    set_menu_item_native_edit_action(
+                        nsmenu_item,
+                        resolve_native_edit_action(action).action,
+                    );
+                }
 
                 // Set initial properties for the item.
                 apply_changes(

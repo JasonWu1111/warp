@@ -5,10 +5,15 @@
 // respond to their actions.
 @interface WarpCustomMenuItemHandler : NSObject <NSMenuItemValidation> {
     void *rustContext;
+    SEL nativeEditAction;
 }
 
 // Init, wrapping a pointer which is significant to Rust.
 - (id)initWithContext:(void *)wrapper;
+
+// Optional standard AppKit responder selector (e.g. copy:, paste:) delegated
+// directly to a focused native WKWebView.
+- (void)setNativeEditAction:(SEL)action;
 
 // Action set on menu items.
 - (void)itemWasTriggered:(NSMenuItem *)item;

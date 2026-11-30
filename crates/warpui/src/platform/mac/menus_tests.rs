@@ -31,7 +31,7 @@ use warpui_core::platform::menu::{
 
 use super::{
     apply_changes, apply_native_edit_action, is_reserved_native_edit_keystroke, make_menu_item,
-    resolve_native_edit_action, restore_menu_item_custom_target,
+    resolve_native_edit_action,
 };
 
 /// How many outer pool cycles for the retain → autorelease test.
@@ -185,7 +185,7 @@ fn reserved_native_edit_keystrokes_only_match_standard_edit_shortcuts() {
 }
 
 #[test]
-fn native_edit_action_delegation_switches_and_restores_menu_item_target() {
+fn native_edit_action_keeps_custom_handler_and_validates_non_webview_state() {
     unsafe {
         let pool = NSAutoreleasePool::new(nil);
         let item = make_menu_item(MenuItem::Custom(
@@ -205,9 +205,9 @@ fn native_edit_action_delegation_switches_and_restores_menu_item_target() {
         assert_eq!(menu_item.action(), Some(objc2_sel!(itemWasTriggered:)));
 
         apply_native_edit_action(item, NativeEditAction::Copy);
-        let delegated_target: *const Object = msg_send![item, target];
-        assert!(delegated_target.is_null());
-        assert_eq!(menu_item.action(), Some(objc2_sel!(copy:)));
+        let target_after: *const Object = msg_send![item, target];
+        assert_eq!(target_after, handler_ptr);
+        assert_eq!(menu_item.action(), Some(objc2_sel!(itemWasTriggered:)));
         assert_eq!(menu_item.title().to_string(), "Copy");
         assert_eq!(menu_item.keyEquivalent().to_string(), "c");
         assert_eq!(
@@ -215,10 +215,13 @@ fn native_edit_action_delegation_switches_and_restores_menu_item_target() {
             NSEventModifierFlags::Command
         );
 
-        restore_menu_item_custom_target(item);
-        let restored_target: *const Object = msg_send![item, target];
-        assert_eq!(restored_target, handler_ptr);
-        assert_eq!(menu_item.action(), Some(objc2_sel!(itemWasTriggered:)));
+        // Outside a focused WKWebView, validateMenuItem: falls back to the item's enabled flag.
+        menu_item.setEnabled(false);
+        let valid_when_disabled: bool = msg_send![handler_ptr, validateMenuItem: item];
+        assert!(!valid_when_disabled);
+        menu_item.setEnabled(true);
+        let valid_when_enabled: bool = msg_send![handler_ptr, validateMenuItem: item];
+        assert!(valid_when_enabled);
 
         pool.drain();
     }
