@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::FairMutex;
 use warpui::{App, EntityId};
@@ -21,7 +22,7 @@ use crate::terminal::model::index::Point;
 use crate::terminal::model::terminal_model::{BlockIndex, BlockSortDirection};
 use crate::test_util::assert_eventually;
 use crate::test_util::settings::initialize_settings_for_tests;
-use crate::view_components::find::FindDirection;
+use crate::view_components::find::{FindDirection, FindEvent};
 
 /// Helper to create an AbsoluteMatch at a given row with default column span.
 fn make_match(row: u64) -> AbsoluteMatch {
@@ -943,4 +944,137 @@ fn test_focused_match_index_walks_across_terminal_and_ai_blocks() {
         .expect("Index 1 should resolve to terminal match.");
     assert_eq!(focused_terminal.block_index, BlockIndex(0));
     assert_eq!(focused_terminal.grid_type, GridType::Output);
+}
+
+#[test]
+fn test_live_output_avoids_scanning_flash_and_spurious_ran_find_events() {
+    struct FindEventObserver;
+    impl warpui::Entity for FindEventObserver {
+        type Event = ();
+    }
+
+    App::test((), |mut app| async move {
+        initialize_settings_for_tests(&mut app);
+
+        let mut mock_terminal_model = TerminalModel::mock(None, None);
+        mock_terminal_model.simulate_long_running_block("agent", "first needle line\r\n");
+        let terminal_model = Arc::new(FairMutex::new(mock_terminal_model));
+
+        let test_model = app.add_model(|ctx| {
+            let mut model = TerminalFindModel::new(terminal_model.clone(), ctx);
+            if model.async_find_controller.is_none() {
+                model.async_find_controller =
+                    Some(AsyncFindController::new(terminal_model.clone()));
+            }
+            model
+        });
+
+        let options = FindOptions {
+            query: Some("needle".to_owned().into()),
+            is_case_sensitive: false,
+            is_regex_enabled: false,
+            blocks_to_include_in_results: None,
+        };
+
+        test_model.update(&mut app, |model, ctx| {
+            model.async_find_controller.as_mut().unwrap().start_find(
+                &options,
+                BlockSortDirection::MostRecentLast,
+                ctx,
+            );
+        });
+
+        assert_eventually!(
+            200 => test_model.update(&mut app, |model, _| {
+                model
+                    .async_find_controller
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.status(), AsyncFindStatus::Complete))
+            }),
+            "Initial async find should complete"
+        );
+
+        let initial_matches = test_model.read(&app, |model, _| {
+            model.async_find_controller.as_ref().unwrap().match_count()
+        });
+        assert_eq!(initial_matches, 1);
+
+        // Drain any trailing throttled notification from the initial scan before observing live updates.
+        warpui::r#async::Timer::after(std::time::Duration::from_millis(80)).await;
+
+        let ran_find_count = Arc::new(AtomicUsize::new(0));
+        let counter = ran_find_count.clone();
+        let _observer = app.add_model(|ctx| {
+            ctx.subscribe_to_model(
+                &test_model,
+                move |_: &mut FindEventObserver, _, event, _| {
+                    if matches!(event, FindEvent::RanFind) {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    }
+                },
+            );
+            FindEventObserver
+        });
+
+        // Stream non-matching output twice and trigger incremental find reruns.
+        for line in [
+            "agent streaming output without keyword\r\n",
+            "another streaming chunk without keyword\r\n",
+        ] {
+            terminal_model.lock().process_bytes(line);
+            test_model.update(&mut app, |model, ctx| {
+                model.rerun_find_on_active_grid(ctx);
+                assert!(
+                    !model.is_async_find_scanning(),
+                    "Live output invalidation must not flip status back to Scanning"
+                );
+            });
+        }
+
+        // A subsequent wakeup with no dirty rows must not wipe matches or emit RanFind.
+        test_model.update(&mut app, |model, ctx| {
+            model.rerun_find_on_active_grid(ctx);
+            let controller = model.async_find_controller.as_ref().unwrap();
+            assert!(!controller.is_scanning());
+            assert_eq!(controller.match_count(), 1);
+        });
+
+        // Allow the background task and throttle stream to drain any pending messages.
+        warpui::r#async::Timer::after(std::time::Duration::from_millis(120)).await;
+
+        assert_eq!(
+            ran_find_count.load(Ordering::SeqCst),
+            0,
+            "Non-matching live output should not emit FindEvent::RanFind"
+        );
+        let matches_after_non_matching = test_model.read(&app, |model, _| {
+            let c = model.async_find_controller.as_ref().unwrap();
+            (c.match_count(), c.is_scanning())
+        });
+        assert_eq!(matches_after_non_matching, (1, false));
+
+        // Now stream output that DOES contain the search keyword.
+        terminal_model
+            .lock()
+            .process_bytes("second needle arrived\r\n");
+        test_model.update(&mut app, |model, ctx| {
+            model.rerun_find_on_active_grid(ctx);
+            assert!(
+                !model.is_async_find_scanning(),
+                "Matching live output invalidation must not flash Scanning"
+            );
+        });
+
+        assert_eventually!(
+            200 => test_model.update(&mut app, |model, _| {
+                model.async_find_controller.as_ref().unwrap().match_count() == 2
+            }),
+            "Matching live output should be discovered asynchronously"
+        );
+
+        assert_eventually!(
+            200 => ran_find_count.load(Ordering::SeqCst) >= 1,
+            "Matching live output should emit FindEvent::RanFind"
+        );
+    });
 }

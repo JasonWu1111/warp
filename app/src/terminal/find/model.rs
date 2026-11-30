@@ -237,7 +237,7 @@ impl FindModel for TerminalFindModel {
     }
 
     fn is_scanning(&self) -> bool {
-        self.is_async_find_scanning()
+        !self.terminal_model.lock().is_alt_screen_active() && self.is_async_find_scanning()
     }
 }
 
@@ -452,9 +452,15 @@ impl TerminalFindModel {
     pub fn rerun_find_on_active_grid(&mut self, ctx: &mut ModelContext<Self>) {
         if self.terminal_model.lock().is_alt_screen_active() {
             if let Some(old_find_state) = self.alt_screen_find_run.take() {
-                self.alt_screen_find_run =
-                    Some(old_find_state.rerun(self.terminal_model.lock().alt_screen()));
-                ctx.emit(FindEvent::RanFind);
+                let prev_match_count = old_find_state.matches().len();
+                let prev_focused = old_find_state.focused_match_index();
+                let new_find_state = old_find_state.rerun(self.terminal_model.lock().alt_screen());
+                let changed = new_find_state.matches().len() != prev_match_count
+                    || new_find_state.focused_match_index() != prev_focused;
+                self.alt_screen_find_run = Some(new_find_state);
+                if changed {
+                    ctx.emit(FindEvent::RanFind);
+                }
             }
             return;
         }
@@ -494,7 +500,9 @@ impl TerminalFindModel {
             // Drop the model lock before emitting events.
             drop(model);
 
-            self.invalidate_async_find_block(active_block_index, output_dirty_info, ctx);
+            if let Some(info) = output_dirty_info {
+                self.invalidate_async_find_block(active_block_index, Some(info), ctx);
+            }
             if let Some(info) = command_dirty_info {
                 self.invalidate_async_find_block(active_block_index, Some(info), ctx);
             }
@@ -534,6 +542,21 @@ impl TerminalFindModel {
                 ctx.emit(FindEvent::RanFind);
             }
         }
+    }
+
+    /// Reruns find on the active grid after a terminal resize reflows rows.
+    pub fn rerun_find_after_resize(&mut self, ctx: &mut ModelContext<Self>) {
+        if !self.terminal_model.lock().is_alt_screen_active()
+            && self
+                .async_find_controller
+                .as_ref()
+                .is_some_and(|c| c.has_active_find())
+        {
+            let active_block_index = self.terminal_model.lock().block_list().active_block_index();
+            self.invalidate_async_find_block(active_block_index, None, ctx);
+            return;
+        }
+        self.rerun_find_on_active_grid(ctx);
     }
 
     /// Focus the "next" match, depending on the given [`FindDirection`], in the active find run's
@@ -659,12 +682,12 @@ impl TerminalFindModel {
         dirty_info: Option<(RangeInclusive<usize>, GridType, u64)>,
         ctx: &mut ModelContext<Self>,
     ) {
-        if let Some(controller) = self.async_find_controller.as_mut() {
-            controller.invalidate_block(block_index, dirty_info);
-        } else {
+        let Some(controller) = self.async_find_controller.as_mut() else {
             return;
+        };
+        if controller.invalidate_block(block_index, dirty_info) {
+            ctx.emit(FindEvent::RanFind);
         }
-        ctx.emit(FindEvent::RanFind);
     }
 
     /// Notifies async find that a block has completed.
@@ -677,20 +700,13 @@ impl TerminalFindModel {
         block_index: BlockIndex,
         ctx: &mut ModelContext<Self>,
     ) {
-        if self.async_find_controller.is_none() {
+        let Some(controller) = self.async_find_controller.as_ref() else {
+            return;
+        };
+        if !controller.has_active_find() {
             return;
         }
-
-        // Check if there's an active find before acquiring the lock.
-        let has_active_find = self
-            .async_find_controller
-            .as_ref()
-            .map(|c| c.has_active_find())
-            .unwrap_or(false);
-
-        if !has_active_find {
-            return;
-        }
+        let already_scanned = controller.has_scanned_block(block_index);
 
         log::trace!(
             "[async_find] notify_block_completed: block_index={:?}",
@@ -714,8 +730,12 @@ impl TerminalFindModel {
         };
 
         // Use invalidate_async_find_block which handles the dirty range properly.
+        // Skip a redundant full rescan if this block was already scanned and no
+        // new dirty rows remain.
         let dirty_info = dirty_range.map(|range| (range, GridType::Output, num_lines_truncated));
-        self.invalidate_async_find_block(block_index, dirty_info, ctx);
+        if dirty_info.is_some() || !already_scanned {
+            self.invalidate_async_find_block(block_index, dirty_info, ctx);
+        }
     }
 
     /// Returns the async find controller, if enabled.

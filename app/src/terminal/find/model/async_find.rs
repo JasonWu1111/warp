@@ -343,16 +343,29 @@ impl BlockFindResults {
     }
 
     /// Removes all results for a specific block index.
-    fn remove_block(&mut self, block_index: BlockIndex) {
-        self.terminal_matches
-            .retain(|(idx, _), _| *idx != block_index);
+    ///
+    /// Returns `true` if any stored matches were removed.
+    fn remove_block(&mut self, block_index: BlockIndex) -> bool {
+        let mut removed_any_matches = false;
+        self.terminal_matches.retain(|(idx, _), matches| {
+            if *idx == block_index {
+                if !matches.is_empty() {
+                    removed_any_matches = true;
+                }
+                false
+            } else {
+                true
+            }
+        });
         self.terminal_total_indices.remove(&block_index);
+        removed_any_matches
     }
 
     /// Updates matches for a dirty range within a specific block grid.
     ///
     /// This removes all existing matches that overlap with the dirty range and
     /// inserts the new matches in their place, maintaining ascending order.
+    /// Returns `true` if the stored matches for this grid changed.
     ///
     /// Adapted from `FilterState::update_dirty_matches` in filtering.rs.
     fn update_dirty_matches(
@@ -361,16 +374,23 @@ impl BlockFindResults {
         grid_type: GridType,
         dirty_range: RangeInclusive<u64>,
         new_matches: Vec<AbsoluteMatch>,
-    ) {
-        let matches = self
-            .terminal_matches
-            .entry((block_index, grid_type))
-            .or_default();
+    ) -> bool {
+        let Some(matches) = self.terminal_matches.get_mut(&(block_index, grid_type)) else {
+            if new_matches.is_empty() {
+                return false;
+            }
+            self.terminal_matches
+                .insert((block_index, grid_type), new_matches);
+            return true;
+        };
 
         // If there are no current matches, just insert the new ones.
         if matches.is_empty() {
+            if new_matches.is_empty() {
+                return false;
+            }
             *matches = new_matches;
-            return;
+            return true;
         }
 
         // If the dirty range is before all existing matches, insert at the start.
@@ -378,8 +398,11 @@ impl BlockFindResults {
             .first()
             .is_some_and(|first_match| *dirty_range.end() < first_match.start_row())
         {
+            if new_matches.is_empty() {
+                return false;
+            }
             matches.splice(0..0, new_matches);
-            return;
+            return true;
         }
 
         // If the dirty range is after all existing matches, append at the end.
@@ -387,8 +410,11 @@ impl BlockFindResults {
             .last()
             .is_some_and(|last_match| last_match.end_row() < *dirty_range.start())
         {
+            if new_matches.is_empty() {
+                return false;
+            }
             matches.extend(new_matches);
-            return;
+            return true;
         }
 
         // Find the range of matches that overlap with the dirty range.
@@ -411,6 +437,10 @@ impl BlockFindResults {
             replace_start..replace_start
         };
 
+        if matches[replace_range.clone()] == new_matches[..] {
+            return false;
+        }
+
         matches.splice(replace_range, new_matches);
 
         // Assert that matches are still in ascending order.
@@ -418,6 +448,7 @@ impl BlockFindResults {
             matches.windows(2).all(|w| w[0] <= w[1]),
             "Matches should be in ascending order after update_dirty_matches"
         );
+        true
     }
 }
 
@@ -863,6 +894,8 @@ impl AsyncFindController {
         msg: FindTaskMessage,
         ctx: &mut ModelContext<TerminalFindModel>,
     ) {
+        let mut should_notify = false;
+
         match msg {
             FindTaskMessage::BlockGridMatches {
                 block_index,
@@ -870,21 +903,7 @@ impl AsyncFindController {
                 matches,
             } => {
                 if !matches.is_empty() {
-                    // Store TotalIndex for this block if not already known
-                    // (e.g. the block was added after the initial scan).
-                    if !self
-                        .block_results
-                        .terminal_total_indices
-                        .contains_key(&block_index)
-                    {
-                        let total_index = {
-                            let model = self.terminal_model.lock();
-                            total_index_for_block(block_index, model.block_list())
-                        };
-                        self.block_results
-                            .terminal_total_indices
-                            .insert(block_index, total_index);
-                    }
+                    self.ensure_terminal_total_index(block_index);
 
                     self.block_results
                         .terminal_matches
@@ -901,6 +920,7 @@ impl AsyncFindController {
                     // filter-hidden rows so they're excluded from the count,
                     // focus, and highlights (also re-clamps focus).
                     self.recompute_filtered_for_block(block_index);
+                    should_notify = true;
                 }
             }
             FindTaskMessage::DirtyRangeMatches {
@@ -909,7 +929,10 @@ impl AsyncFindController {
                 dirty_range,
                 matches,
             } => {
-                self.block_results.update_dirty_matches(
+                if !matches.is_empty() {
+                    self.ensure_terminal_total_index(block_index);
+                }
+                let matches_changed = self.block_results.update_dirty_matches(
                     block_index,
                     grid_type,
                     dirty_range,
@@ -918,10 +941,16 @@ impl AsyncFindController {
                 // Prune matches that have been truncated from scrollback.
                 // Dirty range messages arrive when the active block receives
                 // new output, which is exactly when truncation can occur.
-                self.prune_truncated_matches(block_index, grid_type);
-                // Recompute filter-hidden state for the (possibly updated)
-                // output matches; also re-clamps the focused index.
-                self.recompute_filtered_for_block(block_index);
+                let pruned = self.prune_truncated_matches(block_index, grid_type);
+                if matches_changed || pruned {
+                    if self.focused_match_index.is_none() && self.match_count() > 0 {
+                        self.focused_match_index = Some(0);
+                    }
+                    // Recompute filter-hidden state for the (possibly updated)
+                    // output matches; also re-clamps the focused index.
+                    self.recompute_filtered_for_block(block_index);
+                    should_notify = true;
+                }
             }
             FindTaskMessage::ScanAIBlock {
                 view_id,
@@ -951,18 +980,44 @@ impl AsyncFindController {
                             .ai_total_indices
                             .insert(view_id, total_index);
                         self.clamp_focused_match_index();
+                        should_notify = true;
                     }
                 }
             }
             FindTaskMessage::Done => {
+                let was_scanning = matches!(self.status, AsyncFindStatus::Scanning);
                 self.status = AsyncFindStatus::Complete;
+                should_notify = was_scanning;
             }
         }
 
-        // Signal the throttled UI-update stream.
-        if let Some(tx) = &self.throttle_tx {
+        // Signal the throttled UI-update stream only when visible state changed.
+        if should_notify && let Some(tx) = &self.throttle_tx {
             let _ = tx.try_send(());
         }
+    }
+
+    fn ensure_terminal_total_index(&mut self, block_index: BlockIndex) {
+        if !self
+            .block_results
+            .terminal_total_indices
+            .contains_key(&block_index)
+        {
+            let total_index = {
+                let model = self.terminal_model.lock();
+                total_index_for_block(block_index, model.block_list())
+            };
+            self.block_results
+                .terminal_total_indices
+                .insert(block_index, total_index);
+        }
+    }
+
+    /// Returns `true` if `block_index` has already been recorded in the current find run.
+    pub fn has_scanned_block(&self, block_index: BlockIndex) -> bool {
+        self.block_results
+            .terminal_total_indices
+            .contains_key(&block_index)
     }
 
     /// Cancels the current find operation, if any.
@@ -1009,6 +1064,7 @@ impl AsyncFindController {
     ///
     /// This enqueues work into the shared queue so the background task handles
     /// it asynchronously. No scanning happens on the main thread.
+    /// Returns `true` if visible match state changed immediately.
     ///
     /// # Arguments
     /// * `block_index` - The index of the block that changed.
@@ -1018,20 +1074,23 @@ impl AsyncFindController {
         &mut self,
         block_index: BlockIndex,
         dirty_info: Option<(RangeInclusive<usize>, GridType, u64)>,
-    ) {
+    ) -> bool {
         if self.current_config.is_none() {
-            return;
+            return false;
         }
 
         let Some(queue) = self.work_queue.clone() else {
-            return;
+            return false;
         };
 
         // For a full block rescan (no dirty range), clear existing results now
         // so stale matches are not shown while the rescan is pending.
+        let mut changed = false;
         if dirty_info.is_none() {
-            self.block_results.remove_block(block_index);
-            self.clamp_focused_match_index();
+            changed = self.block_results.remove_block(block_index);
+            if changed {
+                self.clamp_focused_match_index();
+            }
         }
 
         log::trace!(
@@ -1042,9 +1101,9 @@ impl AsyncFindController {
 
         queue.invalidate_block(block_index, dirty_info);
 
-        // Mark status as scanning so the polling loop stays alive while the
-        // background task processes the new work.
-        self.status = AsyncFindStatus::Scanning;
+        // Keep `status` as-is during live incremental updates so the find bar
+        // does not flash "Scanning..." on every streaming output chunk.
+        changed
     }
 
     /// Returns matches for a specific terminal block grid as AbsoluteMatch references.
@@ -1069,11 +1128,12 @@ impl AsyncFindController {
     ///
     /// This removes matches whose start row has been truncated from scrollback,
     /// keeping the match count and focused index accurate.
-    fn prune_truncated_matches(&mut self, block_index: BlockIndex, grid_type: GridType) {
+    /// Returns `true` if any stored matches were removed.
+    fn prune_truncated_matches(&mut self, block_index: BlockIndex, grid_type: GridType) -> bool {
         let num_lines_truncated = {
             let model = self.terminal_model.lock();
             let Some(block) = model.block_list().block_at(block_index) else {
-                return;
+                return false;
             };
             match grid_type {
                 GridType::Output => block.output_grid().grid_handler().num_lines_truncated(),
@@ -1081,12 +1141,12 @@ impl AsyncFindController {
                     .prompt_and_command_grid()
                     .grid_handler()
                     .num_lines_truncated(),
-                _ => return,
+                _ => return false,
             }
         };
 
         if num_lines_truncated == 0 {
-            return;
+            return false;
         }
 
         if let Some(matches) = self
@@ -1094,8 +1154,12 @@ impl AsyncFindController {
             .terminal_matches
             .get_mut(&(block_index, grid_type))
         {
+            let prev_len = matches.len();
             matches.retain(|m| !m.is_truncated(num_lines_truncated));
+            return matches.len() != prev_len;
         }
+
+        false
     }
 
     /// Recomputes `is_filtered` for the Output-grid matches of `block_index`,

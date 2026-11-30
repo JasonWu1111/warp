@@ -17281,9 +17281,11 @@ impl TerminalView {
 
         // Update model with new size info.
         self.model.lock().resize(size_update);
-        self.find_model.update(ctx, |find_model, ctx| {
-            find_model.rerun_find_on_active_grid(ctx);
-        });
+        if self.find_model.as_ref(ctx).is_find_bar_open() && size_update.rows_or_columns_changed() {
+            self.find_model.update(ctx, |find_model, ctx| {
+                find_model.rerun_find_after_resize(ctx);
+            });
+        }
         // Resizing the model already clears selected text, but
         // we also need to clear selections in any rich content blocks (e.g. AI blocks).
         if size_update.rows_or_columns_changed() {

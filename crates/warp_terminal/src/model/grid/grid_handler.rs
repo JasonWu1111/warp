@@ -1745,22 +1745,23 @@ impl GridHandler {
         let range_end = max(dirty_cells_range.end, cursor_point);
         *dirty_cells_range = range_start..range_end;
 
-        // Also update the find dirty rows range.
-        self.update_find_dirty_rows_range(cursor_point.row);
+        // Also update the find dirty rows range across the full dirty span so
+        // rows written before a trailing newline or cursor move are not skipped.
+        self.update_find_dirty_rows_range(range_start.row, range_end.row);
     }
 
-    /// Updates the find dirty rows range to include the given row.
+    /// Updates the find dirty rows range to include `start_row..=end_row`.
     ///
     /// This accumulates dirty rows across multiple byte processing passes
     /// until find explicitly consumes them.
-    fn update_find_dirty_rows_range(&mut self, row: usize) {
+    fn update_find_dirty_rows_range(&mut self, start_row: usize, end_row: usize) {
         self.find_dirty_rows_range = Some(match &self.find_dirty_rows_range {
             Some(existing) => {
-                let start = min(*existing.start(), row);
-                let end = max(*existing.end(), row);
+                let start = min(*existing.start(), start_row);
+                let end = max(*existing.end(), end_row);
                 start..=end
             }
-            None => row..=row,
+            None => start_row..=end_row,
         });
     }
 
