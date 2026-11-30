@@ -332,6 +332,14 @@ pub fn init(app: &mut AppContext) {
     )
     .with_context_predicate(id!("Workspace"))]);
 
+    #[cfg(not(target_family = "wasm"))]
+    app.register_editable_bindings([EditableBinding::new(
+        "workspace:show_mobile_remote_control_modal",
+        "Mobile Remote Control",
+        WorkspaceAction::ShowMobileRemoteControlModal,
+    )
+    .with_context_predicate(id!("Workspace"))]);
+
     #[cfg(any(feature = "dhat_heap_profiling", feature = "heap_usage_tracking"))]
     {
         app.register_editable_bindings([EditableBinding::new(

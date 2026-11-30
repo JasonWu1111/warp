@@ -255,6 +255,22 @@ fn make_new_app_menu(ctx: &AppContext) -> Menu {
         },
         None,
     )));
+    #[cfg(not(target_family = "wasm"))]
+    menu_items.push(MenuItem::Custom(CustomMenuItem::new(
+        "Mobile Remote Control...",
+        move |ctx| {
+            ctx.dispatch_global_action("workspace:show_mobile_remote_control_modal", &());
+        },
+        move |_props, ctx| {
+            let is_active =
+                crate::mobile_remote_control::MobileRemoteControlModel::as_ref(ctx).is_active();
+            MenuItemPropertyChanges {
+                checked: Some(is_active),
+                ..Default::default()
+            }
+        },
+        None,
+    )));
     menu_items.push(MenuItem::Separator);
     menu_items.push(MenuItem::Custom(CustomMenuItem::new(
         "Log out",

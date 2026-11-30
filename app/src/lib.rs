@@ -47,6 +47,8 @@ mod local_control;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod login_item;
 mod menu;
+#[cfg(not(target_family = "wasm"))]
+pub mod mobile_remote_control;
 mod modal;
 mod network;
 mod notebooks;
@@ -2780,6 +2782,14 @@ pub(crate) fn initialize_app(
     {
         ctx.add_singleton_model(local_control::LocalControlBridge::new);
         ctx.add_singleton_model(local_control::LocalControlServer::new);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    if matches!(
+        launch_mode,
+        LaunchMode::App { .. } | LaunchMode::Test { .. }
+    ) {
+        ctx.add_singleton_model(mobile_remote_control::MobileRemoteControlModel::new);
     }
 
     app_state

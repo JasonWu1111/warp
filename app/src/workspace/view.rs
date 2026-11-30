@@ -1127,6 +1127,9 @@ pub struct Workspace {
         Option<PendingSessionConfigTabConfigChipTutorial>,
     onboarding_tutorial_deferred_by_modal: Option<DeferredOnboardingTutorial>,
     new_worktree_modal: ModalViewState<Modal<NewWorktreeModal>>,
+    #[cfg(not(target_family = "wasm"))]
+    mobile_remote_control_modal:
+        ModalViewState<Modal<crate::mobile_remote_control::modal::MobileRemoteControlModal>>,
     close_session_confirmation_dialog: ViewHandle<CloseSessionConfirmationDialog>,
     rewind_confirmation_dialog: ViewHandle<RewindConfirmationDialog>,
     delete_conversation_confirmation_dialog: ViewHandle<DeleteConversationConfirmationDialog>,
@@ -2232,6 +2235,32 @@ impl Workspace {
         ModalViewState::new(modal)
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn build_mobile_remote_control_modal(
+        ctx: &mut ViewContext<Self>,
+    ) -> ModalViewState<Modal<crate::mobile_remote_control::modal::MobileRemoteControlModal>> {
+        use crate::mobile_remote_control::modal::{
+            MobileRemoteControlModal, MobileRemoteControlModalEvent,
+        };
+
+        let body = ctx.add_typed_action_view(MobileRemoteControlModal::new);
+        ctx.subscribe_to_view(&body, |me, _, event, ctx| match event {
+            MobileRemoteControlModalEvent::Close => me.close_mobile_remote_control_modal(ctx),
+        });
+        let modal = ctx.add_typed_action_view(|ctx| {
+            Modal::new(Some("Mobile Remote Control".to_owned()), body, ctx).with_modal_style(
+                UiComponentStyles {
+                    width: Some(480.),
+                    ..Default::default()
+                },
+            )
+        });
+        ctx.subscribe_to_view(&modal, |me, _, event, ctx| match event {
+            ModalEvent::Close => me.close_mobile_remote_control_modal(ctx),
+        });
+        ModalViewState::new(modal)
+    }
+
     fn build_remove_tab_config_confirmation_dialog(
         ctx: &mut ViewContext<Self>,
     ) -> ViewHandle<RemoveTabConfigConfirmationDialog> {
@@ -3108,6 +3137,15 @@ impl Workspace {
 
         let tab_config_params_modal = Self::build_tab_config_params_modal(ctx);
         let new_worktree_modal = Self::build_new_worktree_modal(ctx);
+        #[cfg(not(target_family = "wasm"))]
+        let mobile_remote_control_modal = Self::build_mobile_remote_control_modal(ctx);
+        #[cfg(not(target_family = "wasm"))]
+        ctx.subscribe_to_model(
+            &crate::mobile_remote_control::MobileRemoteControlModel::handle(ctx),
+            |_, _, _, ctx| {
+                ctx.notify();
+            },
+        );
 
         let session_config_modal = Self::build_session_config_modal(ctx);
 
@@ -3529,6 +3567,8 @@ impl Workspace {
             pending_session_config_tab_config_chip_tutorial: None,
             onboarding_tutorial_deferred_by_modal: None,
             new_worktree_modal,
+            #[cfg(not(target_family = "wasm"))]
+            mobile_remote_control_modal,
             close_session_confirmation_dialog,
             rewind_confirmation_dialog,
             delete_conversation_confirmation_dialog,
@@ -11640,6 +11680,14 @@ impl Workspace {
                 body.on_close(ctx);
             });
         });
+        ctx.notify();
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn close_mobile_remote_control_modal(&mut self, ctx: &mut ViewContext<Self>) {
+        self.current_workspace_state
+            .is_mobile_remote_control_modal_open = false;
+        self.mobile_remote_control_modal.close();
         ctx.notify();
     }
 
@@ -22126,6 +22174,85 @@ impl Workspace {
         .finish()
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    fn render_mobile_remote_control_button(
+        &self,
+        appearance: &Appearance,
+        ctx: &AppContext,
+    ) -> Box<dyn Element> {
+        use crate::mobile_remote_control::{MobileRemoteControlModel, RemoteControlToolbarStatus};
+
+        let status = MobileRemoteControlModel::as_ref(ctx).toolbar_status();
+        let is_highlighted = status == RemoteControlToolbarStatus::Live
+            || self
+                .current_workspace_state
+                .is_mobile_remote_control_modal_open;
+        let tooltip = match status {
+            RemoteControlToolbarStatus::Stopped => "Mobile Remote Control",
+            RemoteControlToolbarStatus::Standby => "Mobile Remote Control (Standby)",
+            RemoteControlToolbarStatus::Live => "Mobile Remote Control (Live · Phone Viewing)",
+        };
+        let button = self
+            .render_tab_bar_icon_button(
+                appearance,
+                icons::Icon::Phone01,
+                &self.mouse_states.mobile_remote_control,
+                WorkspaceAction::ShowMobileRemoteControlModal,
+                tooltip.to_owned(),
+                None,
+                is_highlighted,
+                false,
+            )
+            .finish();
+
+        let theme = appearance.theme();
+        let indicator = match status {
+            RemoteControlToolbarStatus::Stopped => None,
+            RemoteControlToolbarStatus::Standby => {
+                let muted_color: ColorU = theme.sub_text_color(theme.background()).into();
+                Some(
+                    ConstrainedBox::new(
+                        Container::new(Empty::new().finish())
+                            .with_border(Border::all(1.5).with_border_color(muted_color))
+                            .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+                            .finish(),
+                    )
+                    .with_width(6.)
+                    .with_height(6.)
+                    .finish(),
+                )
+            }
+            RemoteControlToolbarStatus::Live => Some(
+                ConstrainedBox::new(
+                    Rect::new()
+                        .with_background(theme.ui_green_color())
+                        .with_corner_radius(CornerRadius::with_all(Radius::Percentage(50.)))
+                        .finish(),
+                )
+                .with_width(6.)
+                .with_height(6.)
+                .finish(),
+            ),
+        };
+
+        if let Some(indicator) = indicator {
+            let mut stack = Stack::new();
+            stack.add_child(button);
+            stack.add_positioned_child(
+                indicator,
+                OffsetPositioning::offset_from_parent(
+                    Vector2F::zero(),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopRight,
+                    ChildAnchor::TopRight,
+                ),
+            );
+            stack.finish()
+        } else {
+            button
+        }
+    }
+
     /// Adds the configurable right-side toolbar items plus the fixed controls
     /// (update pill, offline indicator, avatar, etc.) that are not configurable.
     fn add_configurable_right_side_tab_bar_controls(
@@ -22160,6 +22287,13 @@ impl Workspace {
                 target.add_child(button);
             }
         }
+
+        #[cfg(not(target_family = "wasm"))]
+        target.add_child(
+            Container::new(self.render_mobile_remote_control_button(appearance, ctx))
+                .with_margin_left(TAB_BAR_ICON_PADDING)
+                .finish(),
+        );
 
         // Legacy AI assistant button (non-agent-mode only)
         if !is_local_only
@@ -25022,6 +25156,20 @@ impl TypedActionView for Workspace {
             OpenNewSessionMenu { anchor } => self.open_new_session_dropdown_menu(*anchor, ctx),
             ToggleTabConfigsMenu => self.toggle_tab_configs_menu(ctx),
             ShowSessionConfigModal => self.show_session_config_modal(ctx),
+            #[cfg(not(target_family = "wasm"))]
+            ShowMobileRemoteControlModal => {
+                self.mobile_remote_control_modal
+                    .view
+                    .update(ctx, |modal, ctx| {
+                        modal.body().update(ctx, |body, ctx| {
+                            body.on_open(ctx);
+                        });
+                    });
+                self.mobile_remote_control_modal.open();
+                self.current_workspace_state
+                    .is_mobile_remote_control_modal_open = true;
+                ctx.notify();
+            }
             DismissSessionConfigTabConfigChip => {
                 self.dismiss_session_config_tab_config_chip(ctx);
             }
@@ -28309,6 +28457,11 @@ impl View for Workspace {
 
         if self.new_worktree_modal.is_open() {
             stack.add_child(self.new_worktree_modal.render());
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if self.mobile_remote_control_modal.is_open() {
+            stack.add_child(self.mobile_remote_control_modal.render());
         }
 
         if self.workflow_modal.as_ref(app).is_open() {

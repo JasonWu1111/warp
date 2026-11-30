@@ -15665,6 +15665,7 @@ dependencies = [
  "pin-project",
  "plist",
  "pprof",
+ "prevent_sleep",
  "preview_proxy",
  "prost",
  "prost-build",

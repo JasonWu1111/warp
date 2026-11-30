@@ -2988,6 +2988,8 @@ pub struct TerminalView {
 
     /// Per-session PTY recorder for writing PTY bytes to a file.
     pty_recorder: ModelHandle<PtyRecorder>,
+    #[cfg(not(target_family = "wasm"))]
+    remote_control_pty_reads_rx: Option<async_broadcast::InactiveReceiver<Arc<Vec<u8>>>>,
 
     /// When viewer-driven sizing is active on the sharer, this stores the
     /// viewer's last reported (rows, cols).
@@ -4544,6 +4546,8 @@ impl TerminalView {
             pending_cloud_mode_start_callback: None,
             pending_cloud_mode_start_abort_handle: None,
             ephemeral_message_model,
+            #[cfg(not(target_family = "wasm"))]
+            remote_control_pty_reads_rx: inactive_pty_reads_rx.clone(),
             pty_recorder: ctx
                 .add_model(|ctx| PtyRecorder::new(inactive_pty_reads_rx, window_id, ctx)),
             active_viewer_driven_size: None,
@@ -9991,6 +9995,153 @@ impl TerminalView {
             CLIAgentSessionsModel::handle(ctx).update(ctx, |sessions, ctx| {
                 sessions.observe_ctrl_c_write(terminal_view_id, ctx);
             });
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn remote_control_subscribe_pty_reads(
+        &self,
+    ) -> Option<async_broadcast::Receiver<Arc<Vec<u8>>>> {
+        self.remote_control_pty_reads_rx
+            .as_ref()
+            .map(|rx| rx.clone().activate())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn remote_control_terminal_state(
+        &self,
+        include_ansi_snapshot: bool,
+        ctx: &AppContext,
+    ) -> crate::mobile_remote_control::bridge::TerminalViewSnapshotData {
+        use warp_terminal::model::grid::Dimensions as _;
+
+        use crate::mobile_remote_control::bridge::{
+            RemoteCliAgentInfo, TerminalInputMode, TerminalViewSnapshotData, normalize_crlf,
+            truncate_utf8_tail,
+        };
+
+        const MAX_BLOCK_HISTORY: usize = 20;
+        const MAX_BLOCK_ROWS: usize = 300;
+        const MAX_SNAPSHOT_BYTES: usize = 160 * 1024;
+
+        let (is_alt_screen, cols, rows, is_long_running, ansi) = {
+            let model = self.model.lock();
+            let is_alt_screen = model.is_alt_screen_active();
+            let cols = model.alt_screen().grid_handler().columns().max(80);
+            let rows = model.alt_screen().grid_handler().total_rows().max(24);
+            let is_long_running = model
+                .block_list()
+                .active_block()
+                .is_active_and_long_running();
+
+            let ansi = if !include_ansi_snapshot {
+                String::new()
+            } else if is_alt_screen {
+                let raw = model.alt_screen().output_to_ansi_string();
+                format!("\x1b[2J\x1b[H{}", normalize_crlf(&raw))
+            } else {
+                let blocks = model.block_list().blocks();
+                let visible_blocks: Vec<_> = blocks
+                    .iter()
+                    .filter(|block| {
+                        !block.is_background()
+                            && !block.is_hidden()
+                            && !block.is_in_band_command_block()
+                    })
+                    .collect();
+                let start = visible_blocks.len().saturating_sub(MAX_BLOCK_HISTORY);
+                let mut combined = String::new();
+                for block in &visible_blocks[start..] {
+                    let cmd = block.command_to_string();
+                    if !cmd.trim().is_empty() {
+                        combined.push_str("\x1b[1;36m❯ \x1b[0m");
+                        combined.push_str(cmd.trim_end_matches(['\r', '\n']));
+                        combined.push_str("\r\n");
+                    }
+                    let output = block
+                        .output_grid()
+                        .contents_to_string(true, Some(MAX_BLOCK_ROWS));
+                    if !output.is_empty() {
+                        combined.push_str(&normalize_crlf(&output));
+                        if !combined.ends_with("\r\n") {
+                            combined.push_str("\r\n");
+                        }
+                    }
+                }
+                truncate_utf8_tail(&combined, MAX_SNAPSHOT_BYTES)
+            };
+
+            (is_alt_screen, cols, rows, is_long_running, ansi)
+        };
+
+        let cli_agent = CLIAgentSessionsModel::as_ref(ctx)
+            .session(self.view_id)
+            .map(RemoteCliAgentInfo::from_session);
+
+        let mode = if is_alt_screen || is_long_running || cli_agent.is_some() {
+            TerminalInputMode::Interactive
+        } else {
+            TerminalInputMode::ShellPrompt
+        };
+
+        TerminalViewSnapshotData {
+            title: self.terminal_title_text(),
+            cwd: self.display_working_directory(ctx),
+            git_branch: self.current_git_branch(ctx),
+            cols,
+            rows,
+            is_alt_screen,
+            mode,
+            cli_agent,
+            ansi,
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn remote_control_send_command(&mut self, text: &str, ctx: &mut ViewContext<Self>) {
+        let (is_alt_screen, is_long_running, needs_bracketed_paste) = {
+            let model = self.model.lock();
+            let is_alt_screen = model.is_alt_screen_active();
+            let is_long_running = model
+                .block_list()
+                .active_block()
+                .is_active_and_long_running();
+            let needs_bracketed_paste = is_alt_screen && model.alt_screen().needs_bracketed_paste();
+            (is_alt_screen, is_long_running, needs_bracketed_paste)
+        };
+        let has_cli_agent = CLIAgentSessionsModel::as_ref(ctx)
+            .session(self.view_id)
+            .is_some();
+
+        if is_alt_screen || is_long_running || has_cli_agent {
+            if text.is_empty() {
+                self.write_viewer_bytes_to_pty(vec![b'\r'], ctx);
+                return;
+            }
+            let payload = if needs_bracketed_paste && text.contains('\n') {
+                let mut bytes = Vec::with_capacity(text.len() + 12);
+                bytes.extend_from_slice(escape_sequences::BRACKETED_PASTE_START);
+                bytes.extend_from_slice(text.as_bytes());
+                bytes.extend_from_slice(escape_sequences::BRACKETED_PASTE_END);
+                bytes
+            } else {
+                text.as_bytes().to_vec()
+            };
+            self.write_viewer_bytes_to_pty(payload, ctx);
+            if !text.ends_with('\r') && !text.ends_with('\n') {
+                // Delay CR slightly so TUI harnesses (e.g. Claude Code / Codex / TRAE CLI)
+                // treat the Enter key as submit rather than part of the pasted chunk.
+                ctx.spawn(
+                    async {
+                        Timer::after(Duration::from_millis(40)).await;
+                    },
+                    |view, _, ctx| {
+                        view.write_viewer_bytes_to_pty(vec![b'\r'], ctx);
+                    },
+                );
+            }
+        } else {
+            self.execute_command_or_set_pending(text, ctx);
         }
     }
 

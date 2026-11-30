@@ -832,6 +832,8 @@ pub enum WorkspaceAction {
     },
     StartAgentOnboardingTutorial(OnboardingTutorial),
     ShowSessionConfigModal,
+    #[cfg(not(target_family = "wasm"))]
+    ShowMobileRemoteControlModal,
     DismissSessionConfigTabConfigChip,
     /// Dismiss the non-blocking feature-intro popover without requiring it to hold focus.
     DismissFeatureIntroModal,
@@ -1223,6 +1225,8 @@ impl WorkspaceAction {
             ShowHoaOnboardingFlow => false,
             #[cfg(target_family = "wasm")]
             ToggleConversationTranscriptDetailsPanel => false,
+            #[cfg(not(target_family = "wasm"))]
+            ShowMobileRemoteControlModal => false,
             #[cfg(debug_assertions)]
             OpenBuildPlanMigrationModal
             | ResetBuildPlanMigrationModalState

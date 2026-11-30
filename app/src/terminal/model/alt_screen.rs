@@ -333,6 +333,22 @@ impl AltScreen {
         )
     }
 
+    pub fn output_to_ansi_string(&self) -> String {
+        let total_rows = self.grid_handler.total_rows();
+        let columns = self.grid_handler.columns();
+        if total_rows == 0 || columns == 0 {
+            return String::new();
+        }
+        self.grid_handler.bounds_to_string(
+            Point::new(0, 0),
+            Point::new(total_rows - 1, columns - 1),
+            true, /* include_esc_sequences */
+            RespectObfuscatedSecrets::Yes,
+            false, /* force_obfuscated_secrets */
+            RespectDisplayedOutput::No,
+        )
+    }
+
     pub fn needs_bracketed_paste(&self) -> bool {
         self.grid_handler.needs_bracketed_paste()
     }

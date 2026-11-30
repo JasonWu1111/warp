@@ -15,6 +15,10 @@ This file provides guidance when working with code in this repository.
   - For day-to-day feature development and verification, prefer the `dev` profile via `./script/build-oss-local` (or `WARP_SKIP_COMMON_SKILLS_INSTALL=1 ./script/run`) rather than full `release-oss` DMG bundling.
   - When a fast optimized local `.app` is needed without DMG overhead, use `./script/build-oss-local --release-fast` (backed by `[profile.release-fast]` in `Cargo.toml`).
   - Only run full `GIT_RELEASE_TAG=v<major>.<minor>.<patch> ./script/bundle -c oss --nouniversal --nosign` (`release-oss` + `.dmg`) when explicitly preparing a final release/installable DMG.
+- **Mobile Remote Control**:
+  - Lives in `app/src/mobile_remote_control/` with a top-right toolbar button (`Icon::Phone01`) and Command Palette action `ShowMobileRemoteControlModal`.
+  - Uses outbound HTTPS sync against a user-configured cloud relay (loaded from `~/.warp-oss/mobile_remote_relay.json` or `WARPX_REMOTE_RELAY_URL` / `WARPX_REMOTE_RELAY_API_KEY`) plus a `127.0.0.1` Local Only fallback. Never commit relay URLs, app IDs, or API keys to the repository, and do not introduce third-party tunnel binaries such as `cloudflared`.
+  - Designed for always-on low power: adaptive polling (`700ms` active viewer / `5s` idle standby skipping ANSI snapshot capture) with hash deduplication, `Keep Awake` defaulting to `Off`, and toolbar indicator states distinguishing `Live` (green dot) vs `Standby` (muted ring).
 
 ## Development Commands
 
