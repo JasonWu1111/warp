@@ -22,6 +22,14 @@ pub const CTRL_C_CANCEL_WINDOW: Duration = Duration::from_secs(2);
 
 const NEEDS_INPUT_STATUS_MESSAGE: &str = "Agent requires user input";
 
+/// Tool-name prefix of the Claude in Chrome MCP server, whose tools drive the user's Chrome.
+const CLAUDE_IN_CHROME_TOOL_PREFIX: &str = "mcp__claude-in-chrome__";
+
+/// Whether `tool_name` names a tool that drives the user's browser.
+fn is_browser_automation_tool(tool_name: &str) -> bool {
+    tool_name.starts_with(CLAUDE_IN_CHROME_TOOL_PREFIX)
+}
+
 /// What caused a session to become [`CLIAgentSessionStatus::Blocked`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BlockedSource {
@@ -346,6 +354,11 @@ pub enum CLIAgentSessionsModelEvent {
         terminal_view_id: EntityId,
         agent: CLIAgent,
     },
+    /// The agent finished a call to a tool that drives the user's browser.
+    BrowserToolUsed {
+        terminal_view_id: EntityId,
+        agent: CLIAgent,
+    },
 }
 
 impl CLIAgentSessionsModelEvent {
@@ -364,6 +377,9 @@ impl CLIAgentSessionsModelEvent {
                 terminal_view_id, ..
             }
             | CLIAgentSessionsModelEvent::SessionUpdated {
+                terminal_view_id, ..
+            }
+            | CLIAgentSessionsModelEvent::BrowserToolUsed {
                 terminal_view_id, ..
             } => *terminal_view_id,
         }
@@ -579,6 +595,19 @@ impl CLIAgentSessionsModel {
                 | CLIAgentEventType::ToolComplete
         ) {
             ctx.emit(CLIAgentSessionsModelEvent::SessionUpdated {
+                terminal_view_id,
+                agent: session.agent,
+            });
+        }
+
+        if matches!(event_type, CLIAgentEventType::ToolComplete)
+            && event
+                .payload
+                .tool_name
+                .as_deref()
+                .is_some_and(is_browser_automation_tool)
+        {
+            ctx.emit(CLIAgentSessionsModelEvent::BrowserToolUsed {
                 terminal_view_id,
                 agent: session.agent,
             });

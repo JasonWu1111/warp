@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use dunce::canonicalize;
 use itertools::Itertools;
@@ -669,6 +671,26 @@ pub enum RightPanelMode {
     FileViewer,
     WebBrowser,
     Shell,
+}
+
+/// Viewer page of the Chrome mirror service (`script/chrome-mirror/chrome-mirror.mjs`). Changing
+/// the port here requires changing that script's default port to match.
+pub const AGENT_BROWSER_MIRROR_URL: &str = "http://127.0.0.1:9333/";
+
+const AGENT_BROWSER_MIRROR_PROBE_TIMEOUT: Duration = Duration::from_millis(50);
+
+/// Whether the Chrome mirror service is accepting connections. The service listens on loopback,
+/// where a connection attempt is accepted or refused immediately, so this does not stall the
+/// caller.
+pub fn is_agent_browser_mirror_running() -> bool {
+    url::Url::parse(AGENT_BROWSER_MIRROR_URL)
+        .ok()
+        .and_then(|url| url.socket_addrs(|| None).ok())
+        .is_some_and(|addrs| {
+            addrs.iter().any(|addr| {
+                TcpStream::connect_timeout(addr, AGENT_BROWSER_MIRROR_PROBE_TIMEOUT).is_ok()
+            })
+        })
 }
 
 /// Returns true for `http://` and `https://` URLs eligible to open in the embedded browser drawer.
@@ -1417,6 +1439,12 @@ impl RightPanelView {
         } else {
             Some(live_url)
         }
+    }
+
+    /// Whether the active tab's drawer is in web browser mode and currently on `url`.
+    pub fn is_browsing_url(&self, url: &str, app: &AppContext) -> bool {
+        self.active_panel_mode(app) == RightPanelMode::WebBrowser
+            && self.active_web_url(app).as_deref() == Some(url)
     }
 
     #[cfg(feature = "local_fs")]

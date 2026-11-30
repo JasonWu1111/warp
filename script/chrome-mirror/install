@@ -1,0 +1,35 @@
+#!/bin/bash
+#
+# Installs the Chrome mirror service outside the repository, so the Claude Code hook that starts it
+# keeps working whichever branch or worktree is checked out.
+#
+#   ./script/chrome-mirror/install
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+INSTALL_DIR="${WARPX_CHROME_MIRROR_DIR:-$HOME/.warp-oss/chrome-mirror}"
+
+mkdir -p "$INSTALL_DIR"
+install -m 0755 "$SCRIPT_DIR/chrome-mirror.mjs" "$SCRIPT_DIR/ensure-running.sh" "$INSTALL_DIR/"
+
+cat << EOF
+Installed the Chrome mirror service to $INSTALL_DIR
+
+A service that is already running keeps the old code until it is restarted:
+  pkill -f chrome-mirror.mjs
+
+To start it whenever Claude Code drives Chrome, register this hook in ~/.claude/settings.json:
+
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__claude-in-chrome__.*",
+        "hooks": [{ "type": "command", "command": "$INSTALL_DIR/ensure-running.sh" }]
+      }
+    ]
+  }
+
+Chrome must allow remote debugging (chrome://inspect/#remote-debugging) and asks for approval
+each time the service connects.
+EOF

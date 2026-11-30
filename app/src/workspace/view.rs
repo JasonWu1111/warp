@@ -546,12 +546,13 @@ use crate::workspace::view::openwarp_launch_modal::{
 use crate::workspace::view::orchestration_launch_modal::{
     OrchestrationLaunchModal, OrchestrationLaunchModalEvent,
 };
+use crate::workspace::view::right_panel::{
+    AGENT_BROWSER_MIRROR_URL, RightDrawerDisplayMode, RightPanelEvent, RightPanelMode,
+    RightPanelView, is_agent_browser_mirror_running,
+};
 #[cfg(feature = "local_fs")]
 use crate::workspace::view::right_panel::{
     DrawerFileRequest, DrawerFileTargetKind, file_url_for_local_path, local_html_file_path_from_url,
-};
-use crate::workspace::view::right_panel::{
-    RightDrawerDisplayMode, RightPanelEvent, RightPanelMode, RightPanelView,
 };
 use crate::workspace::{ForkFromExchange, ForkedConversationDestination};
 use crate::workspaces::update_manager::TeamUpdateManager;
@@ -1216,6 +1217,9 @@ pub struct Workspace {
     left_panel_view: ViewHandle<LeftPanelView>,
     left_panel_views: Vec<ToolPanelView>,
     right_panel_view: ViewHandle<RightPanelView>,
+    /// Terminal views whose agent has had the browser mirror shown during its current turn, so a
+    /// drawer the user closes stays closed until the next prompt.
+    agent_browser_mirror_shown_for: HashSet<EntityId>,
     close_terminal_overlay_button_mouse_state: MouseStateHandle,
     working_directories_model: ModelHandle<pane_group::WorkingDirectoriesModel>,
     agent_management_view: ViewHandle<AgentManagementView>,
@@ -3618,6 +3622,7 @@ impl Workspace {
             left_panel_view,
             left_panel_views,
             right_panel_view,
+            agent_browser_mirror_shown_for: HashSet::new(),
             close_terminal_overlay_button_mouse_state: Default::default(),
             working_directories_model,
             shown_staging_banner_count: 0,
@@ -3866,6 +3871,26 @@ impl Workspace {
         event: &CLIAgentSessionsModelEvent,
         ctx: &mut ViewContext<Self>,
     ) {
+        match event {
+            CLIAgentSessionsModelEvent::BrowserToolUsed {
+                terminal_view_id, ..
+            } => self.mirror_agent_browser_in_drawer(*terminal_view_id, ctx),
+            CLIAgentSessionsModelEvent::StatusChanged {
+                terminal_view_id,
+                is_prompt_submit: true,
+                ..
+            }
+            | CLIAgentSessionsModelEvent::Ended {
+                terminal_view_id, ..
+            } => {
+                self.agent_browser_mirror_shown_for.remove(terminal_view_id);
+            }
+            CLIAgentSessionsModelEvent::Started { .. }
+            | CLIAgentSessionsModelEvent::StatusChanged { .. }
+            | CLIAgentSessionsModelEvent::InputSessionChanged { .. }
+            | CLIAgentSessionsModelEvent::SessionUpdated { .. } => {}
+        }
+
         if matches!(
             event,
             CLIAgentSessionsModelEvent::Started { .. }
@@ -3876,6 +3901,53 @@ impl Workspace {
         {
             ctx.notify();
         }
+    }
+
+    /// Opens the agent browser mirror in the right drawer for the agent running in
+    /// `terminal_view_id`. Does nothing unless that agent is local, its terminal is in the active
+    /// tab, the right side of the window is free, and the mirror service is running. Opens at
+    /// most once per agent turn.
+    fn mirror_agent_browser_in_drawer(
+        &mut self,
+        terminal_view_id: EntityId,
+        ctx: &mut ViewContext<Self>,
+    ) {
+        if !*GeneralSettings::as_ref(ctx).mirror_agent_browser_in_drawer
+            || !ctx.supports_embedded_webview(ctx.window_id())
+            || self
+                .agent_browser_mirror_shown_for
+                .contains(&terminal_view_id)
+        {
+            return;
+        }
+        // The mirror shows this machine's Chrome, which an agent on a remote host cannot drive.
+        let is_local_agent = CLIAgentSessionsModel::as_ref(ctx)
+            .session(terminal_view_id)
+            .is_some_and(|session| !session.is_remote());
+        let pane_group = self.active_tab_pane_group().clone();
+        if !is_local_agent
+            || !pane_group
+                .as_ref(ctx)
+                .contains_terminal_view(terminal_view_id, ctx)
+        {
+            return;
+        }
+        if self.has_right_region(ctx) {
+            let is_mirroring = pane_group.as_ref(ctx).right_panel_open
+                && self
+                    .right_panel_view
+                    .as_ref(ctx)
+                    .is_browsing_url(AGENT_BROWSER_MIRROR_URL, ctx);
+            if is_mirroring {
+                self.agent_browser_mirror_shown_for.insert(terminal_view_id);
+            }
+            return;
+        }
+        if !is_agent_browser_mirror_running() {
+            return;
+        }
+        self.agent_browser_mirror_shown_for.insert(terminal_view_id);
+        self.open_url_in_right_drawer(AGENT_BROWSER_MIRROR_URL.to_owned(), ctx);
     }
 
     /// Handle session settings changes.
@@ -24213,6 +24285,11 @@ impl Workspace {
         }
         if *general_settings.open_links_in_drawer {
             context.set.insert(flags::OPEN_LINKS_IN_DRAWER_CONTEXT_FLAG);
+        }
+        if *general_settings.mirror_agent_browser_in_drawer {
+            context
+                .set
+                .insert(flags::MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG);
         }
 
         if *input_settings.completions_open_while_typing.value() {

@@ -10,6 +10,7 @@ use super::event::{
 use super::{
     BlockedSource, CLIAgentInputEntrypoint, CLIAgentInputState, CLIAgentSession,
     CLIAgentSessionContext, CLIAgentSessionStatus, CLIAgentSessionsModel,
+    CLIAgentSessionsModelEvent,
 };
 use crate::ai::blocklist::{InputConfig, InputType};
 use crate::terminal::CLIAgent;
@@ -1454,5 +1455,94 @@ fn second_ctrl_c_while_armed_reuses_the_existing_window() {
                 "a second Ctrl-C while armed must reuse the existing window, not reset it"
             );
         });
+    });
+}
+
+fn tool_event(event: CLIAgentEventType, tool_name: &str) -> CLIAgentEvent {
+    let mut event = rich_event(event);
+    event.payload.tool_name = Some(tool_name.to_owned());
+    event
+}
+
+/// Feeds `events` to a freshly tracked session and returns that session's terminal view id along
+/// with the terminal view id of every `BrowserToolUsed` event the model emitted.
+fn browser_tool_used_events(app: &mut App, events: &[CLIAgentEvent]) -> (EntityId, Vec<EntityId>) {
+    let model = app.add_singleton_model(|_| CLIAgentSessionsModel::new());
+    let view_id = EntityId::new();
+    let (sender, receiver) = async_channel::unbounded();
+    app.update(|ctx| {
+        ctx.subscribe_to_model(&model, move |_, event: &CLIAgentSessionsModelEvent, _| {
+            if let CLIAgentSessionsModelEvent::BrowserToolUsed {
+                terminal_view_id, ..
+            } = event
+            {
+                let _ = sender.try_send(*terminal_view_id);
+            }
+        });
+    });
+    model.update(app, |m, ctx| {
+        m.set_session(
+            view_id,
+            cli_agent_session(CLIAgentSessionStatus::InProgress, true),
+            ctx,
+        );
+        for event in events {
+            m.update_from_event(view_id, event, ctx);
+        }
+    });
+
+    let mut emitted = Vec::new();
+    while let Ok(terminal_view_id) = receiver.try_recv() {
+        emitted.push(terminal_view_id);
+    }
+    (view_id, emitted)
+}
+
+#[test]
+fn completed_claude_in_chrome_tool_emits_browser_tool_used() {
+    App::test((), |mut app| async move {
+        let events = [
+            tool_event(
+                CLIAgentEventType::ToolComplete,
+                "mcp__claude-in-chrome__tabs_context_mcp",
+            ),
+            tool_event(
+                CLIAgentEventType::ToolComplete,
+                "mcp__claude-in-chrome__navigate",
+            ),
+        ];
+
+        let (view_id, emitted) = browser_tool_used_events(&mut app, &events);
+
+        assert_eq!(emitted, vec![view_id, view_id]);
+    });
+}
+
+#[test]
+fn completed_non_browser_tools_do_not_emit_browser_tool_used() {
+    App::test((), |mut app| async move {
+        let events = [
+            tool_event(CLIAgentEventType::ToolComplete, "Bash"),
+            tool_event(CLIAgentEventType::ToolComplete, "mcp__github__get_issue"),
+            rich_event(CLIAgentEventType::ToolComplete),
+        ];
+
+        let (_, emitted) = browser_tool_used_events(&mut app, &events);
+
+        assert!(emitted.is_empty());
+    });
+}
+
+#[test]
+fn browser_tool_permission_request_does_not_emit_browser_tool_used() {
+    App::test((), |mut app| async move {
+        let events = [tool_event(
+            CLIAgentEventType::PermissionRequest,
+            "mcp__claude-in-chrome__navigate",
+        )];
+
+        let (_, emitted) = browser_tool_used_events(&mut app, &events);
+
+        assert!(emitted.is_empty());
     });
 }

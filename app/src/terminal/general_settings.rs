@@ -86,6 +86,16 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.open_links_in_drawer",
         description: "Whether clicking web links in the terminal opens them inside the right drawer instead of an external browser.",
     },
+    mirror_agent_browser_in_drawer: MirrorAgentBrowserInDrawer {
+        type: bool,
+        default: true,
+        supported_platforms: SupportedPlatforms::MAC,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.mirror_agent_browser_in_drawer",
+        description: "Whether the right drawer opens a live view of the Chrome tab a CLI agent is driving.",
+    },
     welcome_tips_features_used: WelcomeTipsFeaturesUsed {
         type: HashSet<Tip>,
         default: HashSet::new(),

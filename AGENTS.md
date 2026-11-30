@@ -19,6 +19,10 @@ This file provides guidance when working with code in this repository.
   - Lives in `app/src/mobile_remote_control/` with a top-right toolbar button (`Icon::Phone01`) and Command Palette action `ShowMobileRemoteControlModal`.
   - Uses outbound HTTPS sync against a user-configured cloud relay (loaded from `~/.warp-oss/mobile_remote_relay.json` or `WARPX_REMOTE_RELAY_URL` / `WARPX_REMOTE_RELAY_API_KEY`) plus a `127.0.0.1` Local Only fallback. Never commit relay URLs, app IDs, or API keys to the repository, and do not introduce third-party tunnel binaries such as `cloudflared`.
   - Designed for always-on low power: adaptive polling (`700ms` active viewer / `5s` idle standby skipping ANSI snapshot capture) with hash deduplication, `Keep Awake` defaulting to `Off`, and toolbar indicator states distinguishing `Live` (green dot) vs `Standby` (muted ring).
+- **Agent Browser Mirror**:
+  - When a local CLI agent finishes a Claude in Chrome tool call (`mcp__claude-in-chrome__*`), `Workspace::mirror_agent_browser_in_drawer` opens `AGENT_BROWSER_MIRROR_URL` in the right drawer, gated by the `general.mirror_agent_browser_in_drawer` setting.
+  - The page is served by `script/chrome-mirror/chrome-mirror.mjs`, a dependency-free Node 18+ service that screencasts the agent-driven Chrome tab over the DevTools protocol. `./script/chrome-mirror/install` copies it to `~/.warp-oss/chrome-mirror/`, where a Claude Code `PreToolUse` hook (`ensure-running.sh`) starts it on demand.
+  - Keep the port in `AGENT_BROWSER_MIRROR_URL`, `ensure-running.sh`, and `chrome-mirror.mjs` in sync. After editing the scripts, run `node script/chrome-mirror/selftest.mjs` and rerun the install script.
 
 ## Development Commands
 
