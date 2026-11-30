@@ -2,6 +2,19 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.2] - 2026-11-30
+
+### Added
+- **Mobile Remote Control with adaptive cloud relay**:
+  - Adds a top-right toolbar button, App menu item (`Mobile Remote Control...`), and Command Palette action (`ShowMobileRemoteControlModal`) to monitor and interact with local terminal sessions from a mobile browser.
+  - Supports outbound HTTPS sync against a user-configured cloud relay (`~/.warp-oss/mobile_remote_relay.json` or `WARPX_REMOTE_RELAY_URL` / `WARPX_REMOTE_RELAY_API_KEY`) alongside a `127.0.0.1` Local Only fallback, pairing URL + access code authentication, read-only mode toggle, and optional `Keep Awake` (defaulting to `Off`).
+  - Uses always-on low-power adaptive polling (`700ms` active viewer / `5s` idle standby skipping ANSI snapshot capture) with hash deduplication and toolbar status indicators distinguishing `Live` vs `Standby`.
+
+### Fixed
+- **macOS `WKWebView` Edit shortcuts in right drawer**:
+  - Delegates macOS `Edit` menu shortcuts (`Cmd+C`, `Cmd+V`, `Cmd+X`, `Cmd+A`, `Cmd+Z`, `Cmd+Shift+Z`) directly to the native responder chain when a drawer `WKWebView` (Web Browser, HTML/Markdown preview, or popup window) has focus, while suppressing colliding background terminal menu shortcuts and restoring Warp's custom menu handlers when focus returns.
+  - Fixes `firstResponder` restoration to `WarpHostView` when an embedded `WKWebView` is torn down while its internal content view holds focus.
+
 ## [0.1.1] - 2026-11-29
 
 ### Added
