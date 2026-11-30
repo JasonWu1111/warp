@@ -181,6 +181,8 @@ pub(crate) fn initialize_app_with_team_client(app: &mut App, team_client: Arc<dy
     app.add_singleton_model(|ctx| AITipModel::new_for_agent_tips(ctx));
     app.add_singleton_model(|_| SettingsPaneManager::new());
     app.add_singleton_model(|_| AIFactManager::new());
+    #[cfg(not(target_family = "wasm"))]
+    app.add_singleton_model(crate::mobile_remote_control::MobileRemoteControlModel::new);
 
     // Initialize file-based MCP dependencies.
     app.add_singleton_model(|_| DetectedRepositories::default());
@@ -5820,6 +5822,71 @@ fn test_tab_group_rename_blur_does_not_commit_unfinished_name() {
             assert_eq!(
                 workspace.tab_groups[&group_id].name, None,
                 "a rename interrupted by the terminal stealing focus must not be committed"
+            );
+        });
+    });
+}
+
+#[test]
+fn test_right_drawer_toast_avoidance_tracks_display_mode_and_layout() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+
+        let workspace = mock_workspace(&mut app);
+        workspace.update(&mut app, |workspace, ctx| {
+            // Closed drawer: no right-drawer avoidance or overlap.
+            let pane_group = workspace.active_tab_pane_group().as_ref(ctx);
+            assert!(!workspace.is_non_maximized_right_drawer_on_right(pane_group, ctx));
+            assert_eq!(
+                workspace.right_drawer_overlap_in_tab_content(pane_group, true, ctx),
+                0.0
+            );
+
+            // Open right drawer in default Overlay mode (e.g. WebBrowser).
+            workspace
+                .active_tab_pane_group()
+                .update(ctx, |pane_group, _| {
+                    pane_group.right_panel_open = true;
+                    pane_group.is_right_panel_maximized = false;
+                    pane_group.right_panel_mode = RightPanelMode::WebBrowser;
+                });
+            let pane_group = workspace.active_tab_pane_group().as_ref(ctx);
+            assert!(workspace.is_non_maximized_right_drawer_on_right(pane_group, ctx));
+            let overlay_overlap =
+                workspace.right_drawer_overlap_in_tab_content(pane_group, true, ctx);
+            assert!(overlay_overlap > 0.0);
+            assert_eq!(
+                workspace.right_drawer_overlap_in_tab_content(pane_group, false, ctx),
+                overlay_overlap
+            );
+
+            // Switch to Docked mode: still shifts right-edge notifications left of drawer,
+            // while TAB_CONTENT_POSITION_ID only overlaps in horizontal tabs mode.
+            workspace.right_panel_view.update(ctx, |rp, ctx| {
+                rp.toggle_display_mode(ctx);
+            });
+            let pane_group = workspace.active_tab_pane_group().as_ref(ctx);
+            assert!(workspace.is_non_maximized_right_drawer_on_right(pane_group, ctx));
+            assert_eq!(
+                workspace.right_drawer_overlap_in_tab_content(pane_group, true, ctx),
+                0.0
+            );
+            assert_eq!(
+                workspace.right_drawer_overlap_in_tab_content(pane_group, false, ctx),
+                overlay_overlap
+            );
+
+            // Maximized drawer: no left terminal area to shift into.
+            workspace
+                .active_tab_pane_group()
+                .update(ctx, |pane_group, _| {
+                    pane_group.is_right_panel_maximized = true;
+                });
+            let pane_group = workspace.active_tab_pane_group().as_ref(ctx);
+            assert!(!workspace.is_non_maximized_right_drawer_on_right(pane_group, ctx));
+            assert_eq!(
+                workspace.right_drawer_overlap_in_tab_content(pane_group, true, ctx),
+                0.0
             );
         });
     });

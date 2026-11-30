@@ -644,6 +644,8 @@ pub(crate) const VERTICAL_TABS_PANEL_POSITION_ID: &str = "workspace_view:vertica
 
 /// The main content area in a workspace. This is directly below the tab bar.
 const TAB_CONTENT_POSITION_ID: &str = "workspace_view:tab_content";
+const RIGHT_DRAWER_POSITION_ID: &str = "workspace_view:right_drawer";
+const RIGHT_DRAWER_TOAST_GAP: f32 = 8.;
 
 const WELCOME_TIPS_POSITION_ID: &str = "welcome_tips_pill";
 const ELLIPSE_SVG_PATH: &str = "bundled/svg/ellipse.svg";
@@ -23820,7 +23822,13 @@ impl Workspace {
             drawer
         };
 
-        Align::new(overlay_element).right().finish()
+        Align::new(
+            SavePosition::new(overlay_element, RIGHT_DRAWER_POSITION_ID)
+                .for_single_frame()
+                .finish(),
+        )
+        .right()
+        .finish()
     }
 
     fn is_mailbox_on_left(config: &HeaderToolbarChipSelection) -> bool {
@@ -23886,7 +23894,14 @@ impl Workspace {
                 {
                     return None;
                 }
-                Some(ChildView::new(&self.right_panel_view).finish())
+                Some(
+                    SavePosition::new(
+                        ChildView::new(&self.right_panel_view).finish(),
+                        RIGHT_DRAWER_POSITION_ID,
+                    )
+                    .for_single_frame()
+                    .finish(),
+                )
             }
             HeaderToolbarItemKind::AgentManagement
             | HeaderToolbarItemKind::NotificationsMailbox => None,
@@ -23911,24 +23926,114 @@ impl Workspace {
         Some(Shrinkable::new(1.0, ChildView::new(&self.right_panel_view).finish()).finish())
     }
 
+    fn is_non_maximized_right_drawer_on_right(
+        &self,
+        pane_group: &PaneGroup,
+        ctx: &AppContext,
+    ) -> bool {
+        if !pane_group.right_panel_open || pane_group.is_right_panel_maximized {
+            return false;
+        }
+        if pane_group.right_panel_mode == RightPanelMode::CodeReview
+            && !HeaderToolbarItemKind::CodeReview.is_supported(ctx)
+        {
+            return false;
+        }
+        if self.right_panel_view.as_ref(ctx).display_mode() == RightDrawerDisplayMode::Overlay {
+            return true;
+        }
+        !TabSettings::as_ref(ctx)
+            .header_toolbar_chip_selection
+            .left_items()
+            .contains(&HeaderToolbarItemKind::CodeReview)
+    }
+
+    fn right_drawer_overlap_in_tab_content(
+        &self,
+        pane_group: &PaneGroup,
+        vertical_tabs_active: bool,
+        ctx: &AppContext,
+    ) -> f32 {
+        if !self.is_non_maximized_right_drawer_on_right(pane_group, ctx) {
+            return 0.0;
+        }
+        let is_overlay =
+            self.right_panel_view.as_ref(ctx).display_mode() == RightDrawerDisplayMode::Overlay;
+        // In vertical-tabs docked mode, TAB_CONTENT_POSITION_ID wraps only the terminal column to
+        // the left of the drawer; in overlay mode and horizontal-tabs mode it spans across the
+        // drawer as well.
+        if vertical_tabs_active && !is_overlay {
+            return 0.0;
+        }
+        let window_width = ctx
+            .window_bounds(&self.window_id)
+            .map(|bounds| bounds.width())
+            .unwrap_or(1200.0);
+        self.right_panel_view
+            .as_ref(ctx)
+            .effective_width(window_width)
+    }
+
     /// Offset positioning for agent toasts.
     /// TODO: update positioning based on input mode.
-    fn agent_toast_positioning(&self) -> OffsetPositioning {
-        OffsetPositioning::offset_from_save_position_element(
-            TAB_CONTENT_POSITION_ID,
-            vec2f(0., 16.),
-            PositionedElementOffsetBounds::WindowByPosition,
-            PositionedElementAnchor::TopRight,
-            ChildAnchor::TopRight,
-        )
+    fn agent_toast_positioning(right_drawer_on_right: bool) -> OffsetPositioning {
+        if right_drawer_on_right {
+            OffsetPositioning::offset_from_save_position_element(
+                RIGHT_DRAWER_POSITION_ID,
+                vec2f(-RIGHT_DRAWER_TOAST_GAP, 16.),
+                PositionedElementOffsetBounds::WindowByPosition,
+                PositionedElementAnchor::TopLeft,
+                ChildAnchor::TopRight,
+            )
+        } else {
+            OffsetPositioning::offset_from_save_position_element(
+                TAB_CONTENT_POSITION_ID,
+                vec2f(0., 16.),
+                PositionedElementOffsetBounds::WindowByPosition,
+                PositionedElementAnchor::TopRight,
+                ChildAnchor::TopRight,
+            )
+        }
+    }
+
+    /// Offset positioning for HOA agent notification toasts.
+    fn notification_toast_positioning(
+        mailbox_on_left: bool,
+        right_drawer_on_right: bool,
+    ) -> OffsetPositioning {
+        if mailbox_on_left {
+            OffsetPositioning::offset_from_save_position_element(
+                TAB_BAR_POSITION_ID,
+                vec2f(WORKSPACE_PADDING, 4.),
+                PositionedElementOffsetBounds::WindowByPosition,
+                PositionedElementAnchor::BottomLeft,
+                ChildAnchor::TopLeft,
+            )
+        } else if right_drawer_on_right {
+            OffsetPositioning::offset_from_save_position_element(
+                RIGHT_DRAWER_POSITION_ID,
+                vec2f(-RIGHT_DRAWER_TOAST_GAP, 4.),
+                PositionedElementOffsetBounds::WindowByPosition,
+                PositionedElementAnchor::TopLeft,
+                ChildAnchor::TopRight,
+            )
+        } else {
+            OffsetPositioning::offset_from_save_position_element(
+                TAB_BAR_POSITION_ID,
+                vec2f(-WORKSPACE_PADDING, 4.),
+                PositionedElementOffsetBounds::WindowByPosition,
+                PositionedElementAnchor::BottomRight,
+                ChildAnchor::TopRight,
+            )
+        }
     }
 
     /// Offset positioning for global toasts.
     // TODO: update positioning based on input mode.
-    fn global_toast_positioning(&self) -> OffsetPositioning {
+    fn global_toast_positioning(right_drawer_overlap_width: f32) -> OffsetPositioning {
         OffsetPositioning::offset_from_save_position_element(
             TAB_CONTENT_POSITION_ID,
-            vec2f(0., 16.),
+            vec2f(-(right_drawer_overlap_width / 2.0), 16.),
             PositionedElementOffsetBounds::WindowByPosition,
             PositionedElementAnchor::TopMiddle,
             ChildAnchor::TopMiddle,
@@ -27819,7 +27924,10 @@ impl View for Workspace {
             }
         }
 
-        let panels = if self.current_workspace_state.is_any_modal_open(app) {
+        let should_suppress_native_webview = self.current_workspace_state.is_any_modal_open(app)
+            || self.current_workspace_state.is_notification_mailbox_open
+            || (FeatureFlag::AvatarInTabBar.is_enabled() && self.is_user_menu_open);
+        let panels = if should_suppress_native_webview {
             warpui::elements::SuppressNativeWebView::new(panels).finish()
         } else {
             panels
@@ -28876,9 +28984,17 @@ impl View for Workspace {
             .get_active_input_view_handle(app)
             .map(|input| app.view(&input).save_position_id());
 
+        let active_pane_group = self.active_tab_pane_group().as_ref(app);
+        let vertical_tabs_active =
+            FeatureFlag::VerticalTabs.is_enabled() && *TabSettings::as_ref(app).use_vertical_tabs;
+        let right_drawer_on_right =
+            self.is_non_maximized_right_drawer_on_right(active_pane_group, app);
+        let right_drawer_overlap_width =
+            self.right_drawer_overlap_in_tab_content(active_pane_group, vertical_tabs_active, app);
+
         stack.add_positioned_overlay_child(
             ChildView::new(&self.toast_stack).finish(),
-            self.global_toast_positioning(),
+            Self::global_toast_positioning(right_drawer_overlap_width),
         );
 
         // Render agent toast stack (for agent-related notifications) if popup is not open
@@ -28891,34 +29007,15 @@ impl View for Workspace {
                 let mailbox_on_left = Self::is_mailbox_on_left(
                     &TabSettings::as_ref(app).header_toolbar_chip_selection,
                 );
-                let (anchor, child_anchor, offset_x) = if mailbox_on_left {
-                    (
-                        PositionedElementAnchor::BottomLeft,
-                        ChildAnchor::TopLeft,
-                        WORKSPACE_PADDING,
-                    )
-                } else {
-                    (
-                        PositionedElementAnchor::BottomRight,
-                        ChildAnchor::TopRight,
-                        -WORKSPACE_PADDING,
-                    )
-                };
                 stack.add_positioned_overlay_child(
                     ChildView::new(stack_view).finish(),
-                    OffsetPositioning::offset_from_save_position_element(
-                        TAB_BAR_POSITION_ID,
-                        vec2f(offset_x, 4.),
-                        PositionedElementOffsetBounds::WindowByPosition,
-                        anchor,
-                        child_anchor,
-                    ),
+                    Self::notification_toast_positioning(mailbox_on_left, right_drawer_on_right),
                 );
             }
         } else if !self.current_workspace_state.is_agent_management_popup_open {
             stack.add_positioned_overlay_child(
                 ChildView::new(&self.agent_toast_stack).finish(),
-                self.agent_toast_positioning(),
+                Self::agent_toast_positioning(right_drawer_on_right),
             );
         }
 

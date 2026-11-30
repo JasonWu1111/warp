@@ -1274,6 +1274,17 @@ impl RightPanelView {
         self.display_mode
     }
 
+    pub fn effective_width(&self, window_width: f32) -> f32 {
+        let min_width = MIN_SIDEBAR_WIDTH;
+        let max_width = (window_width * MAX_SIDEBAR_WIDTH_RATIO).max(min_width);
+        let raw_width = self
+            .resizable_state_handle
+            .lock()
+            .map(|state| state.size())
+            .unwrap_or(600.0);
+        raw_width.clamp(min_width, max_width)
+    }
+
     pub fn toggle_display_mode(&mut self, ctx: &mut ViewContext<Self>) {
         self.display_mode = self.display_mode.toggled();
         let next_mode = self.display_mode;
