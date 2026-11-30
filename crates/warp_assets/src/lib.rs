@@ -42,6 +42,20 @@ mod tests {
         assert!(Assets.get("bundled/svg/trae.svg").is_ok());
     }
 
+    #[test]
+    fn embeds_warpx_about_logos() {
+        assert!(
+            Assets
+                .get("bundled/svg/warpx-logo-with-light-title.svg")
+                .is_ok()
+        );
+        assert!(
+            Assets
+                .get("bundled/svg/warpx-logo-with-dark-title.svg")
+                .is_ok()
+        );
+    }
+
     #[cfg(not(feature = "standalone"))]
     #[test]
     fn embeds_theme_background() {
