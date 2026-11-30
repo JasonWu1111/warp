@@ -21,11 +21,18 @@ use cocoa::base::nil;
 use cocoa::foundation::NSAutoreleasePool;
 use objc::runtime::Object;
 use objc::{msg_send, sel, sel_impl};
+use objc2::sel as objc2_sel;
+use objc2_app_kit::{NSEventModifierFlags, NSMenuItem as Objc2NSMenuItem};
 use warpui_core::actions::StandardAction;
 use warpui_core::keymap::Keystroke;
-use warpui_core::platform::menu::{MenuItem, MenuItemPropertyChanges};
+use warpui_core::platform::menu::{
+    CustomMenuItem, MenuItem, MenuItemPropertyChanges, NativeEditAction,
+};
 
-use super::{apply_changes, make_menu_item};
+use super::{
+    apply_changes, apply_native_edit_action, is_reserved_native_edit_keystroke, make_menu_item,
+    resolve_native_edit_action, restore_menu_item_custom_target,
+};
 
 /// How many outer pool cycles for the retain → autorelease test.
 const MENU_ITEM_OUTER: usize = 40;
@@ -90,5 +97,129 @@ fn apply_changes_local_pool_memory_behavior() {
 
         // Balance the manual retain above.
         let _: () = msg_send![item, release];
+    }
+}
+
+#[test]
+fn resolve_native_edit_actions_match_standard_macos_selectors() {
+    let cases = [
+        (
+            NativeEditAction::Undo,
+            "Undo",
+            objc2_sel!(undo:),
+            "z",
+            NSEventModifierFlags::Command,
+        ),
+        (
+            NativeEditAction::Redo,
+            "Redo",
+            objc2_sel!(redo:),
+            "Z",
+            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+        ),
+        (
+            NativeEditAction::Cut,
+            "Cut",
+            objc2_sel!(cut:),
+            "x",
+            NSEventModifierFlags::Command,
+        ),
+        (
+            NativeEditAction::Copy,
+            "Copy",
+            objc2_sel!(copy:),
+            "c",
+            NSEventModifierFlags::Command,
+        ),
+        (
+            NativeEditAction::Paste,
+            "Paste",
+            objc2_sel!(paste:),
+            "v",
+            NSEventModifierFlags::Command,
+        ),
+        (
+            NativeEditAction::SelectAll,
+            "Select All",
+            objc2_sel!(selectAll:),
+            "a",
+            NSEventModifierFlags::Command,
+        ),
+    ];
+
+    for (action, title, selector, shortcut, modifiers) in cases {
+        let props = resolve_native_edit_action(action);
+        assert_eq!(props.title.to_string(), title);
+        assert_eq!(props.action, selector);
+        assert_eq!(props.shortcut.to_string(), shortcut);
+        assert_eq!(props.modifiers, modifiers);
+    }
+}
+
+#[test]
+fn reserved_native_edit_keystrokes_only_match_standard_edit_shortcuts() {
+    for shortcut in ["cmd-c", "cmd-v", "cmd-x", "cmd-a", "cmd-z", "cmd-shift-Z"] {
+        let keystroke = Keystroke::parse(shortcut).expect("valid keystroke");
+        assert!(
+            is_reserved_native_edit_keystroke(Some(&keystroke)),
+            "{shortcut} should be reserved for native WebView edit actions"
+        );
+    }
+
+    assert!(!is_reserved_native_edit_keystroke(None));
+    for shortcut in [
+        "cmd-shift-C",
+        "cmd-shift-V",
+        "cmd-alt-v",
+        "ctrl-c",
+        "cmd-t",
+        "cmd-w",
+        "cmd-shift-J",
+    ] {
+        let keystroke = Keystroke::parse(shortcut).expect("valid keystroke");
+        assert!(
+            !is_reserved_native_edit_keystroke(Some(&keystroke)),
+            "{shortcut} should not be reserved for native WebView edit actions"
+        );
+    }
+}
+
+#[test]
+fn native_edit_action_delegation_switches_and_restores_menu_item_target() {
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let item = make_menu_item(MenuItem::Custom(
+            CustomMenuItem::new(
+                "Copy Selected Text",
+                |_| {},
+                |_, _| MenuItemPropertyChanges::default(),
+                Keystroke::parse("cmd-c").ok(),
+            )
+            .with_native_edit_action(NativeEditAction::Copy),
+        ));
+        let menu_item = &*item.cast::<Objc2NSMenuItem>();
+        let handler_ptr: *const Object = msg_send![item, representedObject];
+        assert!(!handler_ptr.is_null());
+        let initial_target: *const Object = msg_send![item, target];
+        assert_eq!(initial_target, handler_ptr);
+        assert_eq!(menu_item.action(), Some(objc2_sel!(itemWasTriggered:)));
+
+        apply_native_edit_action(item, NativeEditAction::Copy);
+        let delegated_target: *const Object = msg_send![item, target];
+        assert!(delegated_target.is_null());
+        assert_eq!(menu_item.action(), Some(objc2_sel!(copy:)));
+        assert_eq!(menu_item.title().to_string(), "Copy");
+        assert_eq!(menu_item.keyEquivalent().to_string(), "c");
+        assert_eq!(
+            menu_item.keyEquivalentModifierMask(),
+            NSEventModifierFlags::Command
+        );
+
+        restore_menu_item_custom_target(item);
+        let restored_target: *const Object = msg_send![item, target];
+        assert_eq!(restored_target, handler_ptr);
+        assert_eq!(menu_item.action(), Some(objc2_sel!(itemWasTriggered:)));
+
+        pool.drain();
     }
 }

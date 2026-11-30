@@ -1,5 +1,5 @@
 use std::boxed::Box;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::rc::Rc;
@@ -7,7 +7,7 @@ use std::rc::Rc;
 use cocoa::base::{id, nil};
 use lazy_static::lazy_static;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::Sel;
+use objc2::runtime::{Bool, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::{
     NSApplication, NSControlStateValue, NSDownArrowFunctionKey, NSEndFunctionKey,
@@ -24,7 +24,7 @@ use warpui_core::actions::StandardAction;
 use warpui_core::keymap::Keystroke;
 use warpui_core::platform::menu::{
     ItemTriggeredCallback, Menu, MenuBar, MenuItem, MenuItemProperties, MenuItemPropertyChanges,
-    UpdateMenuItemCallback,
+    NativeEditAction, UpdateMenuItemCallback,
 };
 
 use super::app::callback_dispatcher;
@@ -92,6 +92,13 @@ struct MenuItemData {
 
     /// Callback when the menu item needs updating.
     update: UpdateMenuItemCallback,
+
+    /// Standard macOS responder-chain edit action to delegate when a native WebView is focused.
+    native_edit_action: Option<NativeEditAction>,
+
+    /// Whether the NSMenuItem is currently wired to the native responder chain instead of
+    /// `WarpCustomMenuItemHandler`.
+    delegated_to_native_edit: Cell<bool>,
 }
 
 impl MenuItemData {
@@ -120,9 +127,22 @@ impl MenuItemData {
 /// The following functions are invoked from Cocoa.
 #[unsafe(no_mangle)]
 extern "C-unwind" fn warp_menu_item_needs_update(item: id, ctx: *mut c_void) {
-    let ctx = MenuItemData::read_context(ctx);
-    let props: MenuItemProperties = ctx.props.borrow().clone();
-    let func = &ctx.update;
+    let data = MenuItemData::read_context(ctx);
+    let webview_focused = unsafe { warp_is_native_webview_focused().as_bool() };
+
+    if webview_focused && let Some(native_action) = data.native_edit_action {
+        data.delegated_to_native_edit.set(true);
+        unsafe { apply_native_edit_action(item, native_action) };
+        return;
+    }
+
+    let was_delegated = data.delegated_to_native_edit.replace(false);
+    if was_delegated {
+        unsafe { restore_menu_item_custom_target(item) };
+    }
+
+    let props: MenuItemProperties = data.props.borrow().clone();
+    let func = &data.update;
 
     let mut updated_properties = callback_dispatcher().update_menu_item(|ctx| func(&props, ctx));
 
@@ -138,7 +158,25 @@ extern "C-unwind" fn warp_menu_item_needs_update(item: id, ctx: *mut c_void) {
     }
 
     // Update any changed properties.
-    ctx.props.borrow_mut().apply(&updated_properties);
+    data.props.borrow_mut().apply(&updated_properties);
+
+    if was_delegated {
+        let restored = data.props.borrow().clone();
+        updated_properties.name.get_or_insert(restored.name);
+        updated_properties
+            .keystroke
+            .get_or_insert(restored.keystroke);
+        updated_properties.disabled.get_or_insert(restored.disabled);
+        updated_properties.checked.get_or_insert(restored.checked);
+    }
+
+    // Prevent background terminal menu items (e.g. Copy Block / Select All Blocks) from stealing
+    // standard edit shortcuts when a focused WKWebView declines validation.
+    if webview_focused && is_reserved_native_edit_keystroke(data.props.borrow().keystroke.as_ref())
+    {
+        updated_properties.disabled = Some(true);
+    }
+
     unsafe { apply_changes(updated_properties, item) };
 }
 
@@ -160,6 +198,8 @@ unsafe extern "C" {
     fn make_warp_custom_menu_item(ctx: *mut c_void) -> id;
     fn set_menu_item_submenu(item: id, submenu: id);
     fn make_services_menu_item() -> id;
+    fn warp_is_native_webview_focused() -> Bool;
+    fn restore_menu_item_custom_target(item: id);
 }
 
 struct StandardMenuItemProperties {
@@ -256,6 +296,80 @@ fn resolve_standard_action(action: StandardAction) -> StandardMenuItemProperties
     }
 }
 
+fn resolve_native_edit_action(action: NativeEditAction) -> StandardMenuItemProperties {
+    let cmd = NSEventModifierFlags::Command;
+    let shift = NSEventModifierFlags::Shift;
+
+    match action {
+        NativeEditAction::Undo => StandardMenuItemProperties {
+            title: ns_string!("Undo"),
+            action: sel!(undo:),
+            shortcut: ns_string!("z"),
+            modifiers: cmd,
+        },
+        NativeEditAction::Redo => StandardMenuItemProperties {
+            title: ns_string!("Redo"),
+            action: sel!(redo:),
+            shortcut: ns_string!("Z"),
+            modifiers: cmd | shift,
+        },
+        NativeEditAction::Cut => StandardMenuItemProperties {
+            title: ns_string!("Cut"),
+            action: sel!(cut:),
+            shortcut: ns_string!("x"),
+            modifiers: cmd,
+        },
+        NativeEditAction::Copy => StandardMenuItemProperties {
+            title: ns_string!("Copy"),
+            action: sel!(copy:),
+            shortcut: ns_string!("c"),
+            modifiers: cmd,
+        },
+        NativeEditAction::Paste => StandardMenuItemProperties {
+            title: ns_string!("Paste"),
+            action: sel!(paste:),
+            shortcut: ns_string!("v"),
+            modifiers: cmd,
+        },
+        NativeEditAction::SelectAll => StandardMenuItemProperties {
+            title: ns_string!("Select All"),
+            action: sel!(selectAll:),
+            shortcut: ns_string!("a"),
+            modifiers: cmd,
+        },
+    }
+}
+
+fn is_reserved_native_edit_keystroke(keystroke: Option<&Keystroke>) -> bool {
+    let Some(keystroke) = keystroke else {
+        return false;
+    };
+    if !keystroke.cmd || keystroke.alt || keystroke.ctrl {
+        return false;
+    }
+    if keystroke.shift {
+        return keystroke.key.eq_ignore_ascii_case("z");
+    }
+    matches!(
+        keystroke.key.to_ascii_lowercase().as_str(),
+        "z" | "x" | "c" | "v" | "a"
+    )
+}
+
+unsafe fn apply_native_edit_action(item: id, action: NativeEditAction) {
+    autoreleasepool(|_| unsafe {
+        let props = resolve_native_edit_action(action);
+        let menu_item = &*item.cast::<NSMenuItem>();
+        menu_item.setTitle(props.title);
+        menu_item.setKeyEquivalent(props.shortcut);
+        menu_item.setKeyEquivalentModifierMask(props.modifiers);
+        menu_item.setState(0 as NSControlStateValue);
+        menu_item.setTarget(None);
+        menu_item.setAction(Some(props.action));
+        menu_item.setEnabled(true);
+    });
+}
+
 /// Determine the key equivalent for the given keystroke
 fn resolve_key_equivalent(keystroke: Option<&Keystroke>) -> (KeyEquivalent, NSEventModifierFlags) {
     let mut flags = NSEventModifierFlags::empty();
@@ -339,6 +453,8 @@ unsafe fn make_menu_item(menu_item: MenuItem) -> id {
                     props: RefCell::new(props.clone()),
                     triggered: custom_menu_item.callback,
                     update: custom_menu_item.updater,
+                    native_edit_action: custom_menu_item.native_edit_action,
+                    delegated_to_native_edit: Cell::new(false),
                 });
 
                 let nsmenu_item = make_warp_custom_menu_item(MenuItemData::into_context(data));

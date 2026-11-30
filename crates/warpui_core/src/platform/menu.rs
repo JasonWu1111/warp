@@ -109,11 +109,24 @@ pub type UpdateMenuItemCallback =
 
 pub type Submenu = Option<Vec<MenuItem>>;
 
+/// Standard macOS responder-chain edit actions that can be delegated directly to a focused native
+/// subview (such as an embedded `WKWebView`) instead of Warp's custom menu handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeEditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 pub struct CustomMenuItem {
     pub properties: MenuItemProperties,
     pub callback: ItemTriggeredCallback,
     pub updater: UpdateMenuItemCallback,
     pub submenu: Submenu,
+    pub native_edit_action: Option<NativeEditAction>,
 }
 
 impl CustomMenuItem {
@@ -140,6 +153,7 @@ impl CustomMenuItem {
             callback: Box::new(callback),
             updater: Box::new(updater),
             submenu: None,
+            native_edit_action: None,
         }
     }
 
@@ -163,6 +177,12 @@ impl CustomMenuItem {
             callback: Box::new(callback),
             updater: Box::new(updater),
             submenu: Some(submenu),
+            native_edit_action: None,
         }
+    }
+
+    pub fn with_native_edit_action(mut self, action: NativeEditAction) -> Self {
+        self.native_edit_action = Some(action);
+        self
     }
 }

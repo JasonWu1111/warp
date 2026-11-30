@@ -15,6 +15,7 @@ use warpui::actions::StandardAction;
 use warpui::keymap::{Keystroke, Trigger};
 use warpui::platform::menu::{
     CustomMenuItem, Menu, MenuBar, MenuItem, MenuItemProperties, MenuItemPropertyChanges,
+    NativeEditAction,
 };
 use warpui::windowing::WindowManager;
 use warpui::{AppContext, SingletonEntity};
@@ -140,6 +141,22 @@ fn updateable_custom_item_with_checkmark(
 /// and is always unchecked
 fn updateable_custom_item_without_checkmark(action: CustomAction, ctx: &AppContext) -> MenuItem {
     updateable_custom_item_with_checkmark(action, ctx, Box::new(|_| false))
+}
+
+fn updateable_native_edit_menu_item(
+    action: CustomAction,
+    native_edit_action: NativeEditAction,
+    ctx: &AppContext,
+) -> MenuItem {
+    MenuItem::Custom(
+        CustomMenuItem::new(
+            &default_name(action, ctx),
+            custom_action_dispatcher(action),
+            custom_action_updater(action, Box::new(|_| false)),
+            custom_shortcut(action),
+        )
+        .with_native_edit_action(native_edit_action),
+    )
 }
 
 fn make_new_app_menu(ctx: &AppContext) -> Menu {
@@ -289,14 +306,14 @@ fn make_new_edit_menu(ctx: &AppContext) -> Menu {
     let mut edit_menu_items = vec![];
 
     let group_1 = vec![
-        updateable_custom_item_without_checkmark(CustomAction::Undo, ctx),
-        updateable_custom_item_without_checkmark(CustomAction::Redo, ctx),
+        updateable_native_edit_menu_item(CustomAction::Undo, NativeEditAction::Undo, ctx),
+        updateable_native_edit_menu_item(CustomAction::Redo, NativeEditAction::Redo, ctx),
     ];
     let group_2 = vec![
-        updateable_custom_item_without_checkmark(CustomAction::Cut, ctx),
-        updateable_custom_item_without_checkmark(CustomAction::Copy, ctx),
-        updateable_custom_item_without_checkmark(CustomAction::Paste, ctx),
-        updateable_custom_item_without_checkmark(CustomAction::SelectAll, ctx),
+        updateable_native_edit_menu_item(CustomAction::Cut, NativeEditAction::Cut, ctx),
+        updateable_native_edit_menu_item(CustomAction::Copy, NativeEditAction::Copy, ctx),
+        updateable_native_edit_menu_item(CustomAction::Paste, NativeEditAction::Paste, ctx),
+        updateable_native_edit_menu_item(CustomAction::SelectAll, NativeEditAction::SelectAll, ctx),
         updateable_custom_item_without_checkmark(CustomAction::ClearEditor, ctx),
     ];
     let group_3 = vec![

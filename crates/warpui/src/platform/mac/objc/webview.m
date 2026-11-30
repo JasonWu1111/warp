@@ -415,8 +415,12 @@ static void warp_open_external_app_url_if_supported(NSURL *url) {
         self.observing = NO;
     }
     if (self.webView) {
-        if (self.hostView && self.hostView.window.firstResponder == self.webView) {
-            [self.hostView.window makeFirstResponder:self.hostView];
+        if (self.hostView && self.hostView.window) {
+            NSResponder *responder = self.hostView.window.firstResponder;
+            if (responder == self.webView || ([responder isKindOfClass:[NSView class]] &&
+                                              [(NSView *)responder isDescendantOf:self.webView])) {
+                [self.hostView.window makeFirstResponder:self.hostView];
+            }
         }
         self.webView.navigationDelegate = nil;
         self.webView.UIDelegate = nil;
