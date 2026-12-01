@@ -834,6 +834,8 @@ pub enum WorkspaceAction {
     ShowSessionConfigModal,
     #[cfg(not(target_family = "wasm"))]
     ShowMobileRemoteControlModal,
+    #[cfg(not(target_family = "wasm"))]
+    ToggleTokenUsagePopover,
     DismissSessionConfigTabConfigChip,
     /// Dismiss the non-blocking feature-intro popover without requiring it to hold focus.
     DismissFeatureIntroModal,
@@ -1226,7 +1228,7 @@ impl WorkspaceAction {
             #[cfg(target_family = "wasm")]
             ToggleConversationTranscriptDetailsPanel => false,
             #[cfg(not(target_family = "wasm"))]
-            ShowMobileRemoteControlModal => false,
+            ShowMobileRemoteControlModal | ToggleTokenUsagePopover => false,
             #[cfg(debug_assertions)]
             OpenBuildPlanMigrationModal
             | ResetBuildPlanMigrationModalState

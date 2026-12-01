@@ -83,6 +83,8 @@ mod tab;
 mod test_util;
 mod throttle;
 mod tips;
+#[cfg(not(target_family = "wasm"))]
+pub mod token_usage;
 mod tracing;
 #[cfg(feature = "tui")]
 mod tui;
@@ -2790,6 +2792,7 @@ pub(crate) fn initialize_app(
         LaunchMode::App { .. } | LaunchMode::Test { .. }
     ) {
         ctx.add_singleton_model(mobile_remote_control::MobileRemoteControlModel::new);
+        ctx.add_singleton_model(token_usage::TokenUsageModel::new);
     }
 
     app_state

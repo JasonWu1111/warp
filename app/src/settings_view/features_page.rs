@@ -84,7 +84,7 @@ use crate::terminal::alt_screen_reporting::{
 };
 use crate::terminal::general_settings::{
     GeneralSettings, LinkTooltip, LoginItem, MirrorAgentBrowserInDrawer, OpenLinksInDrawer,
-    QuitOnLastWindowClosed, RestoreSession, ShowWarningBeforeQuitting,
+    QuitOnLastWindowClosed, RestoreSession, ShowTokenUsageIndicator, ShowWarningBeforeQuitting,
 };
 use crate::terminal::input::OPEN_COMPLETIONS_KEYBINDING_NAME;
 use crate::terminal::keys_settings::{
@@ -361,6 +361,17 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
             flags::MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG,
         )
         .with_enabled(|| cfg!(target_os = "macos")),
+    );
+    toggle_binding_pairs.push(
+        ToggleSettingActionPair::new(
+            "token usage indicator in toolbar",
+            builder(SettingsAction::FeaturesPageToggle(
+                FeaturesPageAction::ToggleShowTokenUsageIndicator,
+            )),
+            context,
+            flags::SHOW_TOKEN_USAGE_INDICATOR_CONTEXT_FLAG,
+        )
+        .with_enabled(|| !cfg!(target_family = "wasm")),
     );
     toggle_binding_pairs.push(
         ToggleSettingActionPair::new(
@@ -782,6 +793,7 @@ pub enum FeaturesPageAction {
     ToggleLinkTooltip,
     ToggleOpenLinksInDrawer,
     ToggleMirrorAgentBrowserInDrawer,
+    ToggleShowTokenUsageIndicator,
     ToggleCompletionsOpenWhileTyping,
     ToggleWarpCompletions,
     ToggleNativeShellCompletions,
@@ -993,6 +1005,10 @@ impl FeaturesPageAction {
             Self::ToggleMirrorAgentBrowserInDrawer => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleMirrorAgentBrowserInDrawer".to_string(),
                 value: to_string(*GeneralSettings::as_ref(ctx).mirror_agent_browser_in_drawer),
+            },
+            Self::ToggleShowTokenUsageIndicator => TelemetryEvent::FeaturesPageAction {
+                action: "ToggleShowTokenUsageIndicator".to_string(),
+                value: to_string(*GeneralSettings::as_ref(ctx).show_token_usage_indicator),
             },
             Self::ToggleCompletionsOpenWhileTyping => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleCompletionsOpenWhileTyping".to_string(),
@@ -1994,6 +2010,15 @@ impl TypedActionView for FeaturesPageView {
                     );
                 });
             }
+            ToggleShowTokenUsageIndicator => {
+                GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(
+                        settings
+                            .show_token_usage_indicator
+                            .toggle_and_save_value(ctx)
+                    );
+                });
+            }
             ToggleShowWarningBeforeQuitting => {
                 GeneralSettings::handle(ctx).update(ctx, |warning_settings, ctx| {
                     report_if_error!(
@@ -2856,6 +2881,13 @@ impl FeaturesPageView {
             .is_supported_on_current_platform()
         {
             general_widgets.push(Box::new(MirrorAgentBrowserInDrawerWidget::default()));
+        }
+        if !cfg!(target_family = "wasm")
+            && general_settings
+                .show_token_usage_indicator
+                .is_supported_on_current_platform()
+        {
+            general_widgets.push(Box::new(ShowTokenUsageIndicatorWidget::default()));
         }
 
         if general_settings
@@ -4987,6 +5019,55 @@ impl SettingsWidget for MirrorAgentBrowserInDrawerWidget {
                 .finish(),
             Some(
                 "When a CLI agent drives Chrome, open a live view of the tab it is operating in the drawer. Requires the Chrome mirror service to be running"
+                    .into(),
+            ),
+        )
+    }
+}
+
+#[derive(Default)]
+struct ShowTokenUsageIndicatorWidget {
+    switch_state: SwitchStateHandle,
+}
+
+impl SettingsWidget for ShowTokenUsageIndicatorWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "token usage indicator toolbar claude codex antigravity agy traecli"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ui_builder = appearance.ui_builder();
+        render_body_item::<FeaturesPageAction>(
+            "Show CLI agent token usage in toolbar".into(),
+            None,
+            LocalOnlyIconState::for_setting(
+                ShowTokenUsageIndicator::storage_key(),
+                ShowTokenUsageIndicator::sync_to_cloud(),
+                &mut view
+                    .button_mouse_states
+                    .local_only_icon_tooltip_states
+                    .borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+            ui_builder
+                .switch(self.switch_state.clone())
+                .check(*GeneralSettings::as_ref(app).show_token_usage_indicator)
+                .build()
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(FeaturesPageAction::ToggleShowTokenUsageIndicator);
+                })
+                .finish(),
+            Some(
+                "Display today's local CLI agent token usage (Claude Code, Antigravity, Codex, TRAE CLI) in the top-right toolbar"
                     .into(),
             ),
         )

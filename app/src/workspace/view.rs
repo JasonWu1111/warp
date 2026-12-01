@@ -690,6 +690,8 @@ pub const TOGGLE_COMMAND_PALETTE_KEYBINDING_NAME: &str = "workspace:toggle_comma
 
 const USER_AVATAR_BUTTON_POSITION_ID: &str = "workspace:user_avatar_button";
 const NOTIFICATIONS_MAILBOX_POSITION_ID: &str = "workspace:notifications_mailbox";
+#[cfg(not(target_family = "wasm"))]
+const TOKEN_USAGE_BUTTON_POSITION_ID: &str = "workspace:token_usage_button";
 pub(crate) const JUMP_TO_LATEST_TOAST_BINDING_NAME: &str = "workspace:jump_to_latest_toast";
 pub(crate) const TOGGLE_NOTIFICATION_MAILBOX_BINDING_NAME: &str =
     "workspace:toggle_notification_mailbox";
@@ -1133,6 +1135,8 @@ pub struct Workspace {
     #[cfg(not(target_family = "wasm"))]
     mobile_remote_control_modal:
         ModalViewState<Modal<crate::mobile_remote_control::modal::MobileRemoteControlModal>>,
+    #[cfg(not(target_family = "wasm"))]
+    token_usage_popover: ViewHandle<crate::token_usage::popover::TokenUsagePopoverView>,
     close_session_confirmation_dialog: ViewHandle<CloseSessionConfirmationDialog>,
     rewind_confirmation_dialog: ViewHandle<RewindConfirmationDialog>,
     delete_conversation_confirmation_dialog: ViewHandle<DeleteConversationConfirmationDialog>,
@@ -3152,6 +3156,24 @@ impl Workspace {
                 ctx.notify();
             },
         );
+        #[cfg(not(target_family = "wasm"))]
+        let token_usage_popover = {
+            use crate::token_usage::popover::{TokenUsagePopoverEvent, TokenUsagePopoverView};
+            let view = ctx.add_typed_action_view(TokenUsagePopoverView::new);
+            ctx.subscribe_to_view(&view, |me, _, event, ctx| match event {
+                TokenUsagePopoverEvent::Close => {
+                    me.current_workspace_state.is_token_usage_popover_open = false;
+                    ctx.notify();
+                }
+            });
+            ctx.subscribe_to_model(
+                &crate::token_usage::TokenUsageModel::handle(ctx),
+                |_, _, _, ctx| {
+                    ctx.notify();
+                },
+            );
+            view
+        };
 
         let session_config_modal = Self::build_session_config_modal(ctx);
 
@@ -3575,6 +3597,8 @@ impl Workspace {
             new_worktree_modal,
             #[cfg(not(target_family = "wasm"))]
             mobile_remote_control_modal,
+            #[cfg(not(target_family = "wasm"))]
+            token_usage_popover,
             close_session_confirmation_dialog,
             rewind_confirmation_dialog,
             delete_conversation_confirmation_dialog,
@@ -3889,6 +3913,22 @@ impl Workspace {
             | CLIAgentSessionsModelEvent::StatusChanged { .. }
             | CLIAgentSessionsModelEvent::InputSessionChanged { .. }
             | CLIAgentSessionsModelEvent::SessionUpdated { .. } => {}
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if matches!(
+            event,
+            CLIAgentSessionsModelEvent::Ended { .. }
+                | CLIAgentSessionsModelEvent::StatusChanged {
+                    status: crate::terminal::cli_agent_sessions::CLIAgentSessionStatus::Success
+                        | crate::terminal::cli_agent_sessions::CLIAgentSessionStatus::Failed { .. }
+                        | crate::terminal::cli_agent_sessions::CLIAgentSessionStatus::Cancelled,
+                    ..
+                }
+        ) {
+            crate::token_usage::TokenUsageModel::handle(ctx).update(ctx, |model, ctx| {
+                model.request_refresh(false, ctx);
+            });
         }
 
         if matches!(
@@ -22249,6 +22289,154 @@ impl Workspace {
     }
 
     #[cfg(not(target_family = "wasm"))]
+    fn render_token_usage_button(
+        &self,
+        appearance: &Appearance,
+        ctx: &AppContext,
+    ) -> Box<dyn Element> {
+        use crate::token_usage::TokenUsageModel;
+        use crate::token_usage::types::format_compact_tokens;
+
+        let model = TokenUsageModel::as_ref(ctx);
+        let snapshot = model.snapshot();
+        let mode = model.display_mode();
+        let is_open = self.current_workspace_state.is_token_usage_popover_open;
+
+        let pill_label = if snapshot.has_loaded {
+            format_compact_tokens(model.today_display_tokens())
+        } else {
+            "—".to_owned()
+        };
+
+        let tooltip_title = format!("Token Usage ({})", mode.label());
+        let tooltip_sublabel = if snapshot.has_loaded {
+            format!(
+                "Today: {} · This Month: {}",
+                format_compact_tokens(model.today_display_tokens()),
+                format_compact_tokens(model.this_month_display_tokens()),
+            )
+        } else {
+            "Scanning local CLI agent logs…".to_owned()
+        };
+
+        let theme = appearance.theme();
+        let text_color = theme.main_text_color(theme.background());
+        let muted_icon_color = theme.sub_text_color(theme.background());
+
+        let mut active_providers: Vec<_> = snapshot
+            .today
+            .providers
+            .iter()
+            .filter(|p| p.totals.display_value(mode) > 0)
+            .collect();
+        active_providers.sort_by(|a, b| {
+            b.totals
+                .display_value(mode)
+                .cmp(&a.totals.display_value(mode))
+                .then_with(|| a.provider.cmp(&b.provider))
+        });
+
+        let mut icons_row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(3.);
+        let mut added_icons = 0usize;
+        for breakdown in active_providers.into_iter().take(2) {
+            if let Some(icon) = breakdown.provider.icon() {
+                icons_row.add_child(
+                    ConstrainedBox::new(
+                        icon.to_warpui_icon(Fill::Solid(breakdown.provider.accent_color()))
+                            .finish(),
+                    )
+                    .with_width(12.)
+                    .with_height(12.)
+                    .finish(),
+                );
+                added_icons += 1;
+            }
+        }
+        if added_icons == 0 {
+            icons_row.add_child(
+                ConstrainedBox::new(
+                    icons::Icon::PieChart
+                        .to_warpui_icon(muted_icon_color)
+                        .finish(),
+                )
+                .with_width(12.5)
+                .with_height(12.5)
+                .finish(),
+            );
+        }
+
+        let label_row = Flex::row()
+            .with_cross_axis_alignment(CrossAxisAlignment::Center)
+            .with_spacing(6.)
+            .with_child(icons_row.finish())
+            .with_child(
+                Text::new(
+                    pill_label,
+                    appearance.ui_font_family(),
+                    appearance.ui_font_size(),
+                )
+                .with_style(Properties {
+                    weight: Weight::Medium,
+                    ..Default::default()
+                })
+                .with_color(text_color.into())
+                .with_selectable(false)
+                .finish(),
+            );
+
+        let mut button_builder = appearance
+            .ui_builder()
+            .button(
+                warpui::ui_components::button::ButtonVariant::Basic,
+                self.mouse_states.token_usage_button.clone(),
+            )
+            .with_custom_label(label_row.finish())
+            .with_style(UiComponentStyles {
+                background: Some(
+                    if is_open {
+                        internal_colors::fg_overlay_3(theme)
+                    } else {
+                        internal_colors::fg_overlay_1(theme)
+                    }
+                    .into(),
+                ),
+                border_radius: Some(CornerRadius::with_all(Radius::Pixels(6.))),
+                padding: Some(Coords {
+                    left: 8.,
+                    right: 8.,
+                    top: 3.,
+                    bottom: 3.,
+                }),
+                ..UiComponentStyles::default()
+            })
+            .with_hovered_styles(UiComponentStyles {
+                background: Some(internal_colors::fg_overlay_2(theme).into()),
+                ..UiComponentStyles::default()
+            })
+            .with_clicked_styles(UiComponentStyles {
+                background: Some(internal_colors::fg_overlay_3(theme).into()),
+                ..UiComponentStyles::default()
+            });
+        if !is_open {
+            button_builder = button_builder.with_tooltip(self.render_tab_bar_icon_button_tooltip(
+                appearance,
+                tooltip_title,
+                Some(tooltip_sublabel),
+            ));
+        }
+        let button = button_builder
+            .build()
+            .on_click(|ctx, _, _| {
+                ctx.dispatch_typed_action(WorkspaceAction::ToggleTokenUsagePopover);
+            })
+            .finish();
+
+        SavePosition::new(button, TOKEN_USAGE_BUTTON_POSITION_ID).finish()
+    }
+
+    #[cfg(not(target_family = "wasm"))]
     fn render_mobile_remote_control_button(
         &self,
         appearance: &Appearance,
@@ -22360,6 +22548,15 @@ impl Workspace {
             if let Some(button) = self.render_header_toolbar_button(&item, appearance, ctx) {
                 target.add_child(button);
             }
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if *GeneralSettings::as_ref(ctx).show_token_usage_indicator {
+            target.add_child(
+                Container::new(self.render_token_usage_button(appearance, ctx))
+                    .with_margin_left(TAB_BAR_ICON_PADDING)
+                    .finish(),
+            );
         }
 
         #[cfg(not(target_family = "wasm"))]
@@ -24291,6 +24488,11 @@ impl Workspace {
                 .set
                 .insert(flags::MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG);
         }
+        if *general_settings.show_token_usage_indicator {
+            context
+                .set
+                .insert(flags::SHOW_TOKEN_USAGE_INDICATOR_CONTEXT_FLAG);
+        }
 
         if *input_settings.completions_open_while_typing.value() {
             context
@@ -25350,6 +25552,17 @@ impl TypedActionView for Workspace {
                 self.mobile_remote_control_modal.open();
                 self.current_workspace_state
                     .is_mobile_remote_control_modal_open = true;
+                ctx.notify();
+            }
+            #[cfg(not(target_family = "wasm"))]
+            ToggleTokenUsagePopover => {
+                let opening = !self.current_workspace_state.is_token_usage_popover_open;
+                self.current_workspace_state.is_token_usage_popover_open = opening;
+                if opening {
+                    self.token_usage_popover.update(ctx, |popover, ctx| {
+                        popover.on_open(ctx);
+                    });
+                }
                 ctx.notify();
             }
             DismissSessionConfigTabConfigChip => {
@@ -28973,6 +29186,30 @@ impl View for Workspace {
                     anchor,
                     child_anchor,
                 ),
+            );
+        }
+
+        #[cfg(not(target_family = "wasm"))]
+        if self.current_workspace_state.is_token_usage_popover_open {
+            let positioning = if *GeneralSettings::as_ref(app).show_token_usage_indicator {
+                OffsetPositioning::offset_from_save_position_element(
+                    TOKEN_USAGE_BUTTON_POSITION_ID,
+                    vec2f(0., 6.),
+                    PositionedElementOffsetBounds::WindowByPosition,
+                    PositionedElementAnchor::BottomRight,
+                    ChildAnchor::TopRight,
+                )
+            } else {
+                OffsetPositioning::offset_from_parent(
+                    vec2f(-12., 40.),
+                    ParentOffsetBounds::WindowByPosition,
+                    ParentAnchor::TopRight,
+                    ChildAnchor::TopRight,
+                )
+            };
+            stack.add_positioned_overlay_child(
+                ChildView::new(&self.token_usage_popover).finish(),
+                positioning,
             );
         }
 

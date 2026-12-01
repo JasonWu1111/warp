@@ -96,6 +96,16 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.mirror_agent_browser_in_drawer",
         description: "Whether the right drawer opens a live view of the Chrome tab a CLI agent is driving.",
     },
+    show_token_usage_indicator: ShowTokenUsageIndicator {
+        type: bool,
+        default: true,
+        supported_platforms: SupportedPlatforms::ALL,
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.show_token_usage_indicator",
+        description: "Whether to display the CLI agent token usage pill in the top-right toolbar.",
+    },
     welcome_tips_features_used: WelcomeTipsFeaturesUsed {
         type: HashSet<Tip>,
         default: HashSet::new(),

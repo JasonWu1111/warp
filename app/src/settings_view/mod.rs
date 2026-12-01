@@ -545,6 +545,7 @@ pub mod flags {
     pub const LINK_TOOLTIP_CONTEXT_FLAG: &str = "Link_Tooltip";
     pub const OPEN_LINKS_IN_DRAWER_CONTEXT_FLAG: &str = "Open_Links_In_Drawer";
     pub const MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG: &str = "Mirror_Agent_Browser_In_Drawer";
+    pub const SHOW_TOKEN_USAGE_INDICATOR_CONTEXT_FLAG: &str = "Show_Token_Usage_Indicator";
     pub const COMPACT_MODE_CONTEXT_FLAG: &str = "Compact_Mode_Enabled";
     pub const CURSOR_BLINK_CONTEXT_FLAG: &str = "Cursor_Blink_Enabled";
     pub const VIM_MODE_CONTEXT_FLAG: &str = "Vim_Mode_Enabled";
