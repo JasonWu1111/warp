@@ -2,6 +2,18 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.3] - 2026-12-01
+
+### Added
+- **Agent Browser Mirror in right drawer**: Automatically mirrors the agent-driven Chrome tab inside the right drawer via the DevTools screencast service (`script/chrome-mirror/`) when a CLI agent finishes a Claude in Chrome tool call, gated by `general.mirror_agent_browser_in_drawer`.
+- **Remote tab creation in Mobile Remote Control**: Allows creating new terminal tabs directly from the mobile remote control web UI.
+- **WarpX About logo & full app-name branding**: Adds custom dark/light WarpX SVG logos in `Settings → About` and updates macOS application menus (`About WarpX`, `Hide WarpX`, `Set WarpX as Default Terminal`, `Quit WarpX`), window titles, quit confirmation dialog, and Settings copy to `WarpX`.
+
+### Fixed
+- **macOS `WKWebView` keyboard edit shortcuts**: Dispatches `Cmd+C`/`V`/`X`/`A`/`Z`/`Shift+Z` directly in `WarpWebView::performKeyEquivalent:` before macOS menu shortcut dispatch so copy/paste works reliably in drawer WebViews.
+- **Right drawer notification & toast alignment**: Anchors agent notification cards to the left of the open right drawer, recenters global toasts over the visible terminal width, and suppresses native `WKWebView` when top-right popovers open.
+- **Search bar flicker during streaming agent output**: Keeps `AsyncFindStatus::Scanning` scoped to initial/refined scans, skips spurious `RanFind` updates on non-matching live output, and fixes `GridHandler` dirty-row span tracking so matching live output still updates immediately.
+
 ## [0.1.2] - 2026-11-30
 
 ### Added
