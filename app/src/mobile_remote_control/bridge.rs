@@ -108,6 +108,7 @@ pub type SnapshotSubscription = (RemoteTerminalSnapshot, Option<PtyReadReceiver>
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BridgeError {
     PaneNotFound,
+    NoWorkspace,
 }
 
 pub fn list_panes(ctx: &mut ModelContext<MobileRemoteControlModel>) -> Vec<RemotePaneInfo> {
@@ -178,7 +179,26 @@ pub fn send_input(
     Ok(())
 }
 
+pub fn create_new_tab(
+    reference_pane_id: Option<&str>,
+    ctx: &mut ModelContext<MobileRemoteControlModel>,
+) -> Result<RemotePaneInfo, BridgeError> {
+    let workspace =
+        find_target_workspace(reference_pane_id, ctx).ok_or(BridgeError::NoWorkspace)?;
+    let new_pane_id = workspace.update(ctx, |ws, ctx| {
+        ws.add_terminal_tab(true, ctx);
+        ws.active_tab_pane_group().as_ref(ctx).focused_pane_id(ctx)
+    });
+    let pane_id_str = new_pane_id.to_string();
+    let entry = find_terminal_pane(&pane_id_str, ctx).ok_or(BridgeError::PaneNotFound)?;
+    let data = entry.terminal_view.read(ctx, |view, app| {
+        view.remote_control_terminal_state(false, app)
+    });
+    Ok(build_pane_info(&entry, &data))
+}
+
 struct TerminalPaneEntry {
+    workspace: ViewHandle<Workspace>,
     window_index: usize,
     tab_index: usize,
     pane_index: usize,
@@ -212,6 +232,29 @@ fn build_pane_info(entry: &TerminalPaneEntry, data: &TerminalViewSnapshotData) -
     }
 }
 
+fn find_target_workspace(
+    reference_pane_id: Option<&str>,
+    ctx: &AppContext,
+) -> Option<ViewHandle<Workspace>> {
+    if let Some(pane_id) = reference_pane_id.filter(|id| !id.is_empty())
+        && let Some(entry) = find_terminal_pane(pane_id, ctx)
+    {
+        return Some(entry.workspace);
+    }
+
+    let mut window_ids: Vec<WindowId> = ctx.window_ids().collect();
+    window_ids.sort_by_key(ToString::to_string);
+    for window_id in window_ids {
+        if let Some(workspace) = ctx
+            .views_of_type::<Workspace>(window_id)
+            .and_then(|workspaces| workspaces.first().cloned())
+        {
+            return Some(workspace);
+        }
+    }
+    None
+}
+
 fn find_terminal_pane(pane_id: &str, ctx: &AppContext) -> Option<TerminalPaneEntry> {
     collect_terminal_panes(ctx)
         .into_iter()
@@ -243,6 +286,7 @@ fn collect_terminal_panes(ctx: &AppContext) -> Vec<TerminalPaneEntry> {
                     pane_group.read(ctx, |pg, ctx| pg.terminal_view_from_pane_id(pane_id, ctx));
                 if let Some(terminal_view) = terminal_view {
                     result.push(TerminalPaneEntry {
+                        workspace: workspace.clone(),
                         window_index,
                         tab_index,
                         pane_index,

@@ -201,12 +201,23 @@ pub const APP_HTML: &str = r####"<!doctype html>
       cursor: pointer; display: inline-flex; align-items: center; justify-content: center;
     }
     .icon-btn:active { opacity: 0.7; }
+    .tabs-bar {
+      display: flex; align-items: center; gap: 6px; padding: 7px 10px;
+      background: #11161d; border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
     .tabs {
-      display: flex; gap: 6px; overflow-x: auto; padding: 7px 10px;
-      background: #11161d; border-bottom: 1px solid var(--border);
-      flex-shrink: 0; scrollbar-width: none;
+      display: flex; gap: 6px; overflow-x: auto; flex: 1; min-width: 0;
+      scrollbar-width: none;
     }
     .tabs::-webkit-scrollbar { display: none; }
+    .new-tab-btn {
+      flex-shrink: 0; width: 30px; height: 30px; border-radius: 9px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      font-size: 16px; font-weight: 600; line-height: 1; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .new-tab-btn:active { opacity: 0.7; }
+    .new-tab-btn:disabled { opacity: 0.4; cursor: default; }
     .tab-chip {
       display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
       padding: 6px 10px; border-radius: 9px; border: 1px solid var(--border);
@@ -296,7 +307,10 @@ pub const APP_HTML: &str = r####"<!doctype html>
       </div>
     </div>
 
-    <div id="tabs" class="tabs"></div>
+    <div class="tabs-bar">
+      <div id="tabs" class="tabs"></div>
+      <button class="new-tab-btn" id="btn-new-tab" title="新建 Tab">+</button>
+    </div>
     <div id="agent-banner" class="agent-banner">
       <span id="agent-banner-text"></span>
       <button class="icon-btn" id="btn-quick-enter">回车确认</button>
@@ -395,6 +409,7 @@ pub const APP_HTML: &str = r####"<!doctype html>
       state.readOnly = ro;
       $('ro-badge').classList.toggle('show', ro);
       $('send-btn').disabled = ro;
+      $('btn-new-tab').disabled = ro;
     }
 
     function stripAnsi(s) {
@@ -602,6 +617,33 @@ pub const APP_HTML: &str = r####"<!doctype html>
     $('btn-refresh').addEventListener('click', () => {
       if (state.activePaneId) connectStream(state.activePaneId);
       fetchPanes(false);
+    });
+    $('btn-new-tab').addEventListener('click', async () => {
+      if (state.readOnly) { showToast('当前为只读模式'); return; }
+      const btn = $('btn-new-tab');
+      btn.disabled = true;
+      try {
+        const res = await fetch('/api/tabs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-WarpX-Remote': '1' },
+          body: JSON.stringify({ reference_pane_id: state.activePaneId })
+        });
+        if (res.status === 401) { location.replace('/login'); return; }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          showToast(data.message || '新建 Tab 失败');
+          return;
+        }
+        const data = await res.json();
+        await fetchPanes(false);
+        if (data.pane && data.pane.pane_id) {
+          selectPane(data.pane.pane_id);
+        }
+      } catch (_) {
+        showToast('新建 Tab 失败，请检查网络');
+      } finally {
+        btn.disabled = state.readOnly;
+      }
     });
     $('btn-logout').addEventListener('click', async () => {
       await fetch('/api/logout', { method: 'POST', headers: { 'X-WarpX-Remote': '1' } }).catch(() => {});

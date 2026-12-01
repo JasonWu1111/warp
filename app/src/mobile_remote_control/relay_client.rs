@@ -159,6 +159,8 @@ struct RelaySyncPayload<'a> {
     snapshot_version: u64,
     panes_unchanged: bool,
     snapshot_unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preferred_pane_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     ack_command_ids: Vec<i64>,
 }
@@ -293,6 +295,7 @@ pub fn spawn_cloud_relay_loop(
         let sync_url = config.sync_endpoint_url();
         let auth_header = format!("Bearer {}", config.api_key.trim());
         let mut desired_pane_id = String::new();
+        let mut pending_preferred_pane_id: Option<String> = None;
         let mut pending_acks: Vec<i64> = Vec::new();
         let mut tracker = SyncTracker::new();
         let mut last_reported_viewer: Option<bool> = None;
@@ -332,6 +335,7 @@ pub fn spawn_cloud_relay_loop(
             };
             let snapshot_version = tracker.next_snapshot_version(snapshot_unchanged);
             let is_read_only = read_only.load(Ordering::Relaxed);
+            let preferred_pane_id_batch = pending_preferred_pane_id.take();
             let ack_batch = std::mem::take(&mut pending_acks);
             let payload = RelaySyncPayload {
                 host_name: &host_name,
@@ -342,6 +346,7 @@ pub fn spawn_cloud_relay_loop(
                 snapshot_version,
                 panes_unchanged,
                 snapshot_unchanged,
+                preferred_pane_id: preferred_pane_id_batch.as_deref(),
                 ack_command_ids: ack_batch.clone(),
             };
 
@@ -387,9 +392,24 @@ pub fn spawn_cloud_relay_loop(
                     if !sync_resp.commands.is_empty() {
                         for cmd in sync_resp.commands {
                             if !read_only.load(Ordering::Relaxed)
-                                && let Some(input_payload) = parse_command_payload(&cmd)
+                                && let Some(action) = parse_command_action(&cmd)
                             {
-                                let _ = backend.send_input(cmd.pane_id, input_payload).await;
+                                match action {
+                                    RelayCommandAction::Input(input_payload) => {
+                                        let _ =
+                                            backend.send_input(cmd.pane_id, input_payload).await;
+                                    }
+                                    RelayCommandAction::NewTab => {
+                                        let reference =
+                                            (!cmd.pane_id.is_empty()).then_some(cmd.pane_id);
+                                        if let Ok(new_pane) =
+                                            backend.create_new_tab(reference).await
+                                        {
+                                            desired_pane_id = new_pane.pane_id.clone();
+                                            pending_preferred_pane_id = Some(new_pane.pane_id);
+                                        }
+                                    }
+                                }
                             }
                             pending_acks.push(cmd.id);
                         }
@@ -399,6 +419,9 @@ pub fn spawn_cloud_relay_loop(
                     delay
                 }
                 Ok(resp) => {
+                    if pending_preferred_pane_id.is_none() {
+                        pending_preferred_pane_id = preferred_pane_id_batch;
+                    }
                     pending_acks.extend(ack_batch);
                     tracker.on_sync_error();
                     last_reported_viewer = None;
@@ -409,6 +432,9 @@ pub fn spawn_cloud_relay_loop(
                     ERROR_BACKOFF_DELAY
                 }
                 Err(err) => {
+                    if pending_preferred_pane_id.is_none() {
+                        pending_preferred_pane_id = preferred_pane_id_batch;
+                    }
                     pending_acks.extend(ack_batch);
                     tracker.on_sync_error();
                     last_reported_viewer = None;
@@ -478,14 +504,21 @@ fn select_target_pane_id(desired_pane_id: &str, panes: &[RemotePaneInfo]) -> Str
         .unwrap_or_default()
 }
 
-fn parse_command_payload(cmd: &RelayPendingCommandDto) -> Option<RemoteInputPayload> {
+#[derive(Debug)]
+enum RelayCommandAction {
+    Input(RemoteInputPayload),
+    NewTab,
+}
+
+fn parse_command_action(cmd: &RelayPendingCommandDto) -> Option<RelayCommandAction> {
     match cmd.kind.as_str() {
-        "command" => Some(RemoteInputPayload::Command {
+        "command" => Some(RelayCommandAction::Input(RemoteInputPayload::Command {
             text: cmd.payload.clone(),
-        }),
-        "raw" => Some(RemoteInputPayload::Raw {
+        })),
+        "raw" => Some(RelayCommandAction::Input(RemoteInputPayload::Raw {
             data: cmd.payload.clone(),
-        }),
+        })),
+        "new_tab" => Some(RelayCommandAction::NewTab),
         _ => None,
     }
 }

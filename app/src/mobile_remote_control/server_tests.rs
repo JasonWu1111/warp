@@ -13,8 +13,9 @@ use crate::mobile_remote_control::bridge::{
 };
 
 struct MockBackend {
-    panes: Vec<RemotePaneInfo>,
+    panes: Mutex<Vec<RemotePaneInfo>>,
     received_inputs: Mutex<Vec<(String, String)>>,
+    created_tab_refs: Mutex<Vec<Option<String>>>,
     pty_tx: async_broadcast::Sender<Arc<Vec<u8>>>,
     pty_rx: async_broadcast::InactiveReceiver<Arc<Vec<u8>>>,
 }
@@ -23,7 +24,7 @@ impl MockBackend {
     fn new() -> Self {
         let (pty_tx, pty_rx) = async_broadcast::broadcast(32);
         Self {
-            panes: vec![RemotePaneInfo {
+            panes: Mutex::new(vec![RemotePaneInfo {
                 pane_id: "pane-1".to_owned(),
                 window_index: 0,
                 tab_index: 0,
@@ -37,8 +38,9 @@ impl MockBackend {
                 is_alt_screen: false,
                 mode: TerminalInputMode::ShellPrompt,
                 cli_agent: None,
-            }],
+            }]),
             received_inputs: Mutex::new(Vec::new()),
+            created_tab_refs: Mutex::new(Vec::new()),
             pty_tx,
             pty_rx: pty_rx.deactivate(),
         }
@@ -47,7 +49,7 @@ impl MockBackend {
 
 impl RemoteControlBackend for MockBackend {
     fn list_panes(&self) -> BoxFuture<'_, Result<Vec<RemotePaneInfo>, BridgeError>> {
-        let panes = self.panes.clone();
+        let panes = self.panes.lock().unwrap().clone();
         Box::pin(async move { Ok(panes) })
     }
 
@@ -55,7 +57,13 @@ impl RemoteControlBackend for MockBackend {
         &self,
         pane_id: String,
     ) -> BoxFuture<'_, Result<SnapshotSubscription, BridgeError>> {
-        let pane = self.panes.iter().find(|p| p.pane_id == pane_id).cloned();
+        let pane = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .cloned();
         let rx = self.pty_rx.clone().activate();
         Box::pin(async move {
             let pane = pane.ok_or(BridgeError::PaneNotFound)?;
@@ -73,7 +81,13 @@ impl RemoteControlBackend for MockBackend {
         &self,
         pane_id: String,
     ) -> BoxFuture<'_, Result<RemoteTerminalSnapshot, BridgeError>> {
-        let pane = self.panes.iter().find(|p| p.pane_id == pane_id).cloned();
+        let pane = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .cloned();
         Box::pin(async move {
             let pane = pane.ok_or(BridgeError::PaneNotFound)?;
             Ok(RemoteTerminalSnapshot {
@@ -92,7 +106,12 @@ impl RemoteControlBackend for MockBackend {
             RemoteInputPayload::Raw { data } => format!("raw:{data}"),
             RemoteInputPayload::Command { text } => format!("cmd:{text}"),
         };
-        let exists = self.panes.iter().any(|p| p.pane_id == pane_id);
+        let exists = self
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|p| p.pane_id == pane_id);
         if exists {
             self.received_inputs.lock().unwrap().push((pane_id, text));
         }
@@ -103,6 +122,35 @@ impl RemoteControlBackend for MockBackend {
                 Err(BridgeError::PaneNotFound)
             }
         })
+    }
+
+    fn create_new_tab(
+        &self,
+        reference_pane_id: Option<String>,
+    ) -> BoxFuture<'_, Result<RemotePaneInfo, BridgeError>> {
+        self.created_tab_refs
+            .lock()
+            .unwrap()
+            .push(reference_pane_id);
+        let mut panes = self.panes.lock().unwrap();
+        let next_idx = panes.len();
+        let pane = RemotePaneInfo {
+            pane_id: format!("pane-{}", next_idx + 1),
+            window_index: 0,
+            tab_index: next_idx,
+            pane_index: 0,
+            title: "zsh".to_owned(),
+            cwd: Some("~/Projects/warp".to_owned()),
+            git_branch: None,
+            is_active: true,
+            cols: 120,
+            rows: 40,
+            is_alt_screen: false,
+            mode: TerminalInputMode::ShellPrompt,
+            cli_agent: None,
+        };
+        panes.push(pane.clone());
+        Box::pin(async move { Ok(pane) })
     }
 
     fn notify_client_count_changed(&self) {}
@@ -224,7 +272,7 @@ async fn unauthenticated_requests_are_rejected_and_pair_cookie_grants_access() {
 }
 
 #[tokio::test]
-async fn read_only_mode_blocks_input_requests() {
+async fn read_only_mode_blocks_input_and_tab_creation_requests() {
     let (port, state, _) = spawn_test_server(true).await;
     let session = state
         .auth
@@ -245,6 +293,61 @@ async fn read_only_mode_blocks_input_requests() {
     )
     .await;
     assert_eq!(status, 403);
+
+    let (status, _, _) = send_http(
+        port,
+        "POST",
+        "/api/tabs",
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, "1"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"reference_pane_id":"pane-1"}"#,
+    )
+    .await;
+    assert_eq!(status, 403);
+}
+
+#[tokio::test]
+async fn create_tab_endpoint_enforces_csrf_and_returns_new_pane() {
+    let (port, state, backend) = spawn_test_server(false).await;
+    let session = state
+        .auth
+        .consume_pair_token(&state.auth.current_pair_token())
+        .unwrap();
+    let cookie = format!("warpx_rc_session={session}");
+
+    let (status, _, _) = send_http(
+        port,
+        "POST",
+        "/api/tabs",
+        &[("Cookie", &cookie), ("Content-Type", "application/json")],
+        r#"{"reference_pane_id":"pane-1"}"#,
+    )
+    .await;
+    assert_eq!(status, 403);
+
+    let (status, _, body) = send_http(
+        port,
+        "POST",
+        "/api/tabs",
+        &[
+            ("Cookie", &cookie),
+            (CSRF_HEADER_NAME, "1"),
+            ("Content-Type", "application/json"),
+        ],
+        r#"{"reference_pane_id":"pane-1"}"#,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["pane"]["pane_id"], "pane-2");
+    assert_eq!(
+        backend.created_tab_refs.lock().unwrap().as_slice(),
+        &[Some("pane-1".to_owned())]
+    );
 }
 
 #[tokio::test]

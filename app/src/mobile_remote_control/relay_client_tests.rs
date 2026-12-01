@@ -1,6 +1,7 @@
 use super::{
     ACTIVE_SYNC_INTERVAL, CloudRelayConfig, FAST_FOLLOWUP_DELAY, IDLE_SYNC_INTERVAL,
-    RelayPendingCommandDto, SyncTracker, parse_command_payload, select_target_pane_id,
+    RelayCommandAction, RelayPendingCommandDto, SyncTracker, parse_command_action,
+    select_target_pane_id,
 };
 use crate::mobile_remote_control::bridge::{RemoteInputPayload, RemotePaneInfo, TerminalInputMode};
 
@@ -48,7 +49,7 @@ fn target_pane_selection_prefers_desired_then_active_then_first() {
 }
 
 #[test]
-fn command_payload_parser_handles_command_raw_and_unknown() {
+fn command_action_parser_handles_command_raw_new_tab_and_unknown() {
     let cmd = RelayPendingCommandDto {
         id: 1,
         pane_id: "p1".to_owned(),
@@ -56,8 +57,8 @@ fn command_payload_parser_handles_command_raw_and_unknown() {
         payload: "git status".to_owned(),
     };
     assert!(matches!(
-        parse_command_payload(&cmd),
-        Some(RemoteInputPayload::Command { text }) if text == "git status"
+        parse_command_action(&cmd),
+        Some(RelayCommandAction::Input(RemoteInputPayload::Command { text })) if text == "git status"
     ));
 
     let raw = RelayPendingCommandDto {
@@ -67,17 +68,28 @@ fn command_payload_parser_handles_command_raw_and_unknown() {
         payload: "\u{0003}".to_owned(),
     };
     assert!(matches!(
-        parse_command_payload(&raw),
-        Some(RemoteInputPayload::Raw { data }) if data == "\u{0003}"
+        parse_command_action(&raw),
+        Some(RelayCommandAction::Input(RemoteInputPayload::Raw { data })) if data == "\u{0003}"
+    ));
+
+    let new_tab = RelayPendingCommandDto {
+        id: 3,
+        pane_id: "p1".to_owned(),
+        kind: "new_tab".to_owned(),
+        payload: String::new(),
+    };
+    assert!(matches!(
+        parse_command_action(&new_tab),
+        Some(RelayCommandAction::NewTab)
     ));
 
     let unknown = RelayPendingCommandDto {
-        id: 3,
+        id: 4,
         pane_id: "p1".to_owned(),
         kind: "other".to_owned(),
         payload: "x".to_owned(),
     };
-    assert!(parse_command_payload(&unknown).is_none());
+    assert!(parse_command_action(&unknown).is_none());
 }
 
 #[test]

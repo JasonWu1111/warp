@@ -54,6 +54,11 @@ pub trait RemoteControlBackend: Send + Sync + 'static {
         payload: RemoteInputPayload,
     ) -> BoxFuture<'_, Result<(), BridgeError>>;
 
+    fn create_new_tab(
+        &self,
+        reference_pane_id: Option<String>,
+    ) -> BoxFuture<'_, Result<RemotePaneInfo, BridgeError>>;
+
     fn notify_client_count_changed(&self);
 }
 
@@ -118,6 +123,19 @@ impl RemoteControlBackend for WarpUiRemoteBackend {
         })
     }
 
+    fn create_new_tab(
+        &self,
+        reference_pane_id: Option<String>,
+    ) -> BoxFuture<'_, Result<RemotePaneInfo, BridgeError>> {
+        let spawner = self.spawner.clone();
+        Box::pin(async move {
+            spawner
+                .spawn(move |_, ctx| bridge::create_new_tab(reference_pane_id.as_deref(), ctx))
+                .await
+                .map_err(|_| BridgeError::NoWorkspace)?
+        })
+    }
+
     fn notify_client_count_changed(&self) {
         let spawner = self.spawner.clone();
         tokio::spawn(async move {
@@ -148,6 +166,7 @@ pub fn build_router(state: RemoteServerState) -> Router {
         .route("/api/login", post(handle_api_login))
         .route("/api/logout", post(handle_api_logout))
         .route("/api/panes", get(handle_list_panes))
+        .route("/api/tabs", post(handle_create_tab))
         .route("/api/panes/{pane_id}/snapshot", get(handle_pane_snapshot))
         .route("/api/panes/{pane_id}/stream", get(handle_pane_stream))
         .route("/api/panes/{pane_id}/input", post(handle_pane_input))
@@ -162,6 +181,12 @@ struct PairQuery {
 #[derive(Deserialize)]
 struct LoginRequest {
     code: String,
+}
+
+#[derive(Deserialize, Default)]
+struct CreateTabRequest {
+    #[serde(default)]
+    reference_pane_id: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -293,6 +318,42 @@ async fn handle_list_panes(State(state): State<RemoteServerState>, headers: Head
     }
 }
 
+async fn handle_create_tab(
+    State(state): State<RemoteServerState>,
+    headers: HeaderMap,
+    body: Option<Json<CreateTabRequest>>,
+) -> Response {
+    if !is_authenticated(&state, &headers) {
+        return unauthorized_json();
+    }
+    if !has_csrf_header(&headers) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "missing_csrf_header" })),
+        )
+            .into_response();
+    }
+    if state.read_only.load(Ordering::Relaxed) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "read_only",
+                "message": "WarpX remote control is currently in read-only mode."
+            })),
+        )
+            .into_response();
+    }
+    let reference_pane_id = body.and_then(|Json(req)| req.reference_pane_id);
+    match state.backend.create_new_tab(reference_pane_id).await {
+        Ok(pane) => Json(json!({ "ok": true, "pane": pane })).into_response(),
+        Err(BridgeError::NoWorkspace | BridgeError::PaneNotFound) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "workspace_unavailable" })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_pane_snapshot(
     State(state): State<RemoteServerState>,
     headers: HeaderMap,
@@ -306,6 +367,11 @@ async fn handle_pane_snapshot(
         Err(BridgeError::PaneNotFound) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "error": "pane_not_found" })),
+        )
+            .into_response(),
+        Err(BridgeError::NoWorkspace) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "workspace_unavailable" })),
         )
             .into_response(),
     }
@@ -344,6 +410,11 @@ async fn handle_pane_input(
             Json(json!({ "error": "pane_not_found" })),
         )
             .into_response(),
+        Err(BridgeError::NoWorkspace) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "workspace_unavailable" })),
+        )
+            .into_response(),
     }
 }
 
@@ -362,6 +433,13 @@ async fn handle_pane_stream(
                 return (
                     StatusCode::NOT_FOUND,
                     Json(json!({ "error": "pane_not_found" })),
+                )
+                    .into_response();
+            }
+            Err(BridgeError::NoWorkspace) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "workspace_unavailable" })),
                 )
                     .into_response();
             }
