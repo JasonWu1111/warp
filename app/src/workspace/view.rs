@@ -22311,9 +22311,9 @@ impl Workspace {
         let tooltip_title = format!("Token Usage ({})", mode.label());
         let tooltip_sublabel = if snapshot.has_loaded {
             format!(
-                "Today: {} · This Month: {}",
+                "Today: {} · 30D: {}",
                 format_compact_tokens(model.today_display_tokens()),
-                format_compact_tokens(model.this_month_display_tokens()),
+                format_compact_tokens(model.last_30_days_display_tokens()),
             )
         } else {
             "Scanning local CLI agent logs…".to_owned()

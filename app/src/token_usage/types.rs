@@ -62,17 +62,17 @@ pub enum TokenUsageRange {
     #[default]
     Today,
     Last7Days,
-    ThisMonth,
+    Last30Days,
 }
 
 impl TokenUsageRange {
-    pub const ALL: [Self; 3] = [Self::Today, Self::Last7Days, Self::ThisMonth];
+    pub const ALL: [Self; 3] = [Self::Today, Self::Last7Days, Self::Last30Days];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::Last7Days => "7D",
-            Self::ThisMonth => "This Month",
+            Self::Last30Days => "30D",
         }
     }
 }
@@ -209,7 +209,7 @@ pub struct RangeUsageSummary {
 pub struct TokenUsageSnapshot {
     pub today: RangeUsageSummary,
     pub last_7_days: RangeUsageSummary,
-    pub this_month: RangeUsageSummary,
+    pub last_30_days: RangeUsageSummary,
     pub last_updated: Option<DateTime<Local>>,
     pub has_loaded: bool,
     pub is_scanning: bool,
@@ -221,7 +221,7 @@ impl TokenUsageSnapshot {
         match range {
             TokenUsageRange::Today => &self.today,
             TokenUsageRange::Last7Days => &self.last_7_days,
-            TokenUsageRange::ThisMonth => &self.this_month,
+            TokenUsageRange::Last30Days => &self.last_30_days,
         }
     }
 }

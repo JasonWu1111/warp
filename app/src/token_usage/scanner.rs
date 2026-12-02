@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, TimeZone};
+use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone};
 
 use super::cache::{TokenUsageCache, prune_old_entries};
 use super::providers::{agy, claude, codex_family};
@@ -73,9 +73,7 @@ pub fn scan_with_roots(
 }
 
 fn compute_min_mtime_secs(today: NaiveDate) -> i64 {
-    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
-    let seven_days_ago = today - Duration::days(6);
-    let earliest = month_start.min(seven_days_ago);
+    let earliest = today - Duration::days(29);
     let earliest_midnight = earliest
         .and_hms_opt(0, 0, 0)
         .and_then(|dt| Local.from_local_datetime(&dt).earliest())
@@ -91,14 +89,11 @@ pub fn aggregate_snapshot(
 ) -> TokenUsageSnapshot {
     let today_str = today.format("%Y-%m-%d").to_string();
     let seven_days_start = (today - Duration::days(6)).format("%Y-%m-%d").to_string();
-    let month_start = NaiveDate::from_ymd_opt(today.year(), today.month(), 1)
-        .unwrap_or(today)
-        .format("%Y-%m-%d")
-        .to_string();
+    let thirty_days_start = (today - Duration::days(29)).format("%Y-%m-%d").to_string();
 
     let mut today_acc = RangeAccumulator::default();
     let mut last_7d_acc = RangeAccumulator::default();
-    let mut month_acc = RangeAccumulator::default();
+    let mut last_30d_acc = RangeAccumulator::default();
 
     for entry in cache.files.values() {
         for bucket in entry.daily_buckets.iter().chain(entry.tail_buckets.iter()) {
@@ -111,8 +106,8 @@ pub fn aggregate_snapshot(
             if bucket.date >= seven_days_start {
                 last_7d_acc.add(entry.provider, &bucket.model, bucket.counters);
             }
-            if bucket.date >= month_start {
-                month_acc.add(entry.provider, &bucket.model, bucket.counters);
+            if bucket.date >= thirty_days_start {
+                last_30d_acc.add(entry.provider, &bucket.model, bucket.counters);
             }
         }
     }
@@ -120,7 +115,7 @@ pub fn aggregate_snapshot(
     TokenUsageSnapshot {
         today: today_acc.finish(),
         last_7_days: last_7d_acc.finish(),
-        this_month: month_acc.finish(),
+        last_30_days: last_30d_acc.finish(),
         last_updated,
         has_loaded: true,
         is_scanning: false,

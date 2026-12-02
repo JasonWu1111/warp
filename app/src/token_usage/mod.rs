@@ -85,9 +85,9 @@ impl TokenUsageModel {
         self.snapshot.today.totals.display_value(self.display_mode)
     }
 
-    pub fn this_month_display_tokens(&self) -> u64 {
+    pub fn last_30_days_display_tokens(&self) -> u64 {
         self.snapshot
-            .this_month
+            .last_30_days
             .totals
             .display_value(self.display_mode)
     }
