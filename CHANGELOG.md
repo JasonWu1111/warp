@@ -2,6 +2,16 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.4] - 2026-12-02
+
+### Added
+- **Local CLI Agent Token Usage tracking in toolbar**:
+  - Scans local session transcripts across Claude Code, Antigravity (`agy`), Codex, and TRAE CLI on a background thread with mtime-indexed caching (`~/.warp-oss/token_usage_cache.json`).
+  - Displays a compact toolbar chip (`Today` / rolling `30D`) and an anchored popover with per-agent breakdowns, `All Tokens` vs `Non-Cached` toggle, manual refresh, and a Settings / Command Palette visibility toggle (`general.show_token_usage_in_toolbar`).
+- **Interrupted CLI Agent session recovery across restarts**:
+  - Tracks active Claude Code, Antigravity (`agy`), Codex, and TRAE CLI sessions per terminal pane UUID in `~/.warp-oss/interrupted_agent_sessions.json` with zero startup overhead (2.5s delayed background resolution + macOS native `libproc` inspection) and multi-instance PID liveness isolation.
+  - Flushes the latest non-empty window/tab snapshot and resolves any remaining session IDs before shutdown (`on_will_terminate`), then restores interrupted tabs with both a synthetic completed resume Block (copyable & natively re-runnable) and a pre-filled command input editor (`claude --resume <id>`, `agy --resume <id>`, `codex resume <id>`, `traecli resume <id>`).
+
 ## [0.1.3] - 2026-12-01
 
 ### Added
