@@ -185,6 +185,8 @@ pub(crate) fn initialize_app_with_team_client(app: &mut App, team_client: Arc<dy
     app.add_singleton_model(crate::mobile_remote_control::MobileRemoteControlModel::new);
     #[cfg(not(target_family = "wasm"))]
     app.add_singleton_model(crate::token_usage::TokenUsageModel::new);
+    #[cfg(not(target_family = "wasm"))]
+    app.add_singleton_model(crate::cli_agent_recovery::CLIAgentRecoveryModel::new);
 
     // Initialize file-based MCP dependencies.
     app.add_singleton_model(|_| DetectedRepositories::default());

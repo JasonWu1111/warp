@@ -6205,8 +6205,30 @@ impl PaneGroup {
                 let terminal_manager = terminal_init.manager;
                 let terminal_view = terminal_init.view;
             } else if #[cfg(feature = "local_tty")] {
-                let all_restored_blocks =
+                #[cfg(not(target_family = "wasm"))]
+                let interrupted_agent_session = if ctx
+                    .has_singleton_model::<crate::cli_agent_recovery::CLIAgentRecoveryModel>()
+                {
+                    crate::cli_agent_recovery::CLIAgentRecoveryModel::handle(ctx)
+                        .update(ctx, |model, _| {
+                            model.take_interrupted_session(terminal_session_uuid)
+                        })
+                } else {
+                    None
+                };
+
+                let mut all_restored_blocks =
                     terminal_view_restored_blocks(restored_blocks, &conversation_restoration);
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(ref session) = interrupted_agent_session {
+                    all_restored_blocks
+                        .get_or_insert_with(Vec::new)
+                        .push(
+                            crate::cli_agent_recovery::CLIAgentRecoveryModel::build_restored_block(
+                                session,
+                            ),
+                        );
+                }
                 let has_conversation_restoration = matches!(
                     &conversation_restoration,
                     Some(
@@ -6257,6 +6279,28 @@ impl PaneGroup {
                 );
                 let terminal_manager = terminal_init.manager;
                 let terminal_view = terminal_init.surface;
+
+                #[cfg(not(target_family = "wasm"))]
+                if ctx.has_singleton_model::<crate::cli_agent_recovery::CLIAgentRecoveryModel>() {
+                    crate::cli_agent_recovery::CLIAgentRecoveryModel::handle(ctx).update(
+                        ctx,
+                        |model, _| {
+                            model.register_pane(
+                                terminal_view.id(),
+                                terminal_session_uuid,
+                                &terminal_manager,
+                                &terminal_view,
+                            );
+                        },
+                    );
+                }
+
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(session) = interrupted_agent_session {
+                    terminal_view.update(ctx, |view, ctx| {
+                        view.prefill_restored_command(&session.resume_command, ctx);
+                    });
+                }
             } else {
                 use crate::terminal::{ShellLaunchState, shell::{ShellName, ShellType}};
 

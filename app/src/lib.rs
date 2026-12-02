@@ -13,6 +13,8 @@ mod banner;
 mod billing;
 mod changelog_model;
 mod chip_configurator;
+#[cfg(not(target_family = "wasm"))]
+pub mod cli_agent_recovery;
 mod cloud_object;
 mod code;
 mod code_review;
@@ -2793,6 +2795,7 @@ pub(crate) fn initialize_app(
     ) {
         ctx.add_singleton_model(mobile_remote_control::MobileRemoteControlModel::new);
         ctx.add_singleton_model(token_usage::TokenUsageModel::new);
+        ctx.add_singleton_model(cli_agent_recovery::CLIAgentRecoveryModel::new);
     }
 
     app_state
@@ -2869,6 +2872,27 @@ pub(crate) fn app_callbacks(
             );
         })),
         on_will_terminate: Some(Box::new(move |ctx| {
+            #[cfg(not(target_family = "wasm"))]
+            if ctx.has_singleton_model::<cli_agent_recovery::CLIAgentRecoveryModel>() {
+                cli_agent_recovery::CLIAgentRecoveryModel::handle(ctx).update(ctx, |model, ctx| {
+                    model.prepare_for_termination(ctx);
+                });
+            }
+
+            if AppExecutionMode::as_ref(ctx).can_save_session()
+                && *GeneralSettings::as_ref(ctx).restore_session
+                && !workspace::cross_window_tab_drag::CrossWindowTabDrag::as_ref(ctx).is_active()
+                && let Some(model_event_sender) = GlobalResourceHandlesProvider::as_ref(ctx)
+                    .get()
+                    .model_event_sender
+                    .clone()
+            {
+                let app_state = app_state::get_app_state(ctx);
+                if !app_state.windows.is_empty() {
+                    let _ = model_event_sender.send(persistence::ModelEvent::Snapshot(app_state));
+                }
+            }
+
             NotebookManager::handle(ctx).update(ctx, |manager, ctx| {
                 // Notebooks are only saved periodically, so ensure that any pending changes have
                 // been sent to the writer thread before terminating.

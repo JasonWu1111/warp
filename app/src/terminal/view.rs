@@ -26850,6 +26850,19 @@ impl TerminalView {
         });
     }
 
+    /// Pre-fills the terminal input editor with a restored command (without executing it) when the
+    /// buffer is currently empty, keeping the input in shell command mode.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn prefill_restored_command(&mut self, command: &str, ctx: &mut ViewContext<Self>) {
+        if command.is_empty() || !self.input.as_ref(ctx).buffer_text(ctx).is_empty() {
+            return;
+        }
+        self.input.update(ctx, |input, ctx| {
+            input.replace_buffer_content(command, ctx);
+            input.set_input_mode_terminal(false, ctx);
+        });
+    }
+
     fn reset_focus_after_rich_block(&mut self, ctx: &mut ViewContext<Self>) {
         self.redetermine_terminal_focus(ctx);
         self.input.update(ctx, |input, ctx| {

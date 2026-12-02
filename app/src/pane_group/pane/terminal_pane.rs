@@ -399,12 +399,20 @@ impl PaneContent for TerminalPane {
         if matches!(detach_type, DetachType::Closed) {
             // Only immediately clear conversations and delete blocks if the session is being
             // permanently closed.
+            let closed_terminal_view_id = self.terminal_view(ctx).id();
             BlocklistAIHistoryModel::handle(ctx).update(ctx, |history_model, ctx| {
-                history_model.clear_conversations_for_closed_terminal_surface(
-                    self.terminal_view(ctx).id(),
-                    ctx,
-                );
+                history_model
+                    .clear_conversations_for_closed_terminal_surface(closed_terminal_view_id, ctx);
             });
+            #[cfg(not(target_family = "wasm"))]
+            if ctx.has_singleton_model::<crate::cli_agent_recovery::CLIAgentRecoveryModel>() {
+                crate::cli_agent_recovery::CLIAgentRecoveryModel::handle(ctx).update(
+                    ctx,
+                    |model, _| {
+                        model.unregister_pane(closed_terminal_view_id);
+                    },
+                );
+            }
             self.delete_blocks(ctx);
         }
 
