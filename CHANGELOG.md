@@ -2,6 +2,14 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.5] - 2026-12-03
+
+### Improved
+- **Low-latency Mobile Remote Control Cloud Relay sync**:
+  - Replaced fixed `700ms` active polling in the WarpX relay client with an event-driven PTY subscriber that stays zero-lock / zero-upload while idle and coalesces live terminal output at `30ms` (interactive burst after commands or pane switches) / `120ms` (~8 FPS streaming).
+  - Added a dedicated `15s` downlink long-poll channel (`/openapi/relay/poll`, with automatic fallback to legacy `/sync` and command ID deduplication) for near-instant remote command execution and standby wakeup.
+  - Added UTF-16-aligned incremental tail snapshot patches (`snapshotPatch`) with automatic full-snapshot recovery on version mismatch (`needFullSnapshot`) and decoupled pane metadata checks (`2.5s` active / `5s` standby).
+
 ## [0.1.4] - 2026-12-02
 
 ### Added
