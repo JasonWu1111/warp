@@ -48,6 +48,40 @@ fn local_html_file_path_from_url_matches_only_local_html_files() {
 
 #[test]
 #[cfg(feature = "local_fs")]
+fn local_media_file_path_from_url_matches_only_local_media_files() {
+    assert_eq!(
+        local_media_file_path_from_url("file:///tmp/screenshot.png"),
+        Some(PathBuf::from("/tmp/screenshot.png"))
+    );
+    assert_eq!(
+        local_media_file_path_from_url("file:///tmp/my%20logo.SVG"),
+        Some(PathBuf::from("/tmp/my logo.SVG"))
+    );
+    assert_eq!(
+        local_media_file_path_from_url("file:///tmp/screen%20recording.mp4"),
+        Some(PathBuf::from("/tmp/screen recording.mp4"))
+    );
+    assert_eq!(
+        local_media_file_path_from_url("file:///tmp/demo.MOV"),
+        Some(PathBuf::from("/tmp/demo.MOV"))
+    );
+    assert_eq!(
+        local_media_file_path_from_url("https://example.com/photo.png"),
+        None
+    );
+    assert_eq!(
+        local_media_file_path_from_url("https://example.com/demo.mp4"),
+        None
+    );
+    assert_eq!(
+        local_media_file_path_from_url("file:///tmp/report.html"),
+        None
+    );
+    assert_eq!(local_media_file_path_from_url("not a url"), None);
+}
+
+#[test]
+#[cfg(feature = "local_fs")]
 fn file_url_for_local_path_round_trips_special_characters() {
     let path = PathBuf::from("/tmp/dir with spaces/报告.html");
     let url = file_url_for_local_path(&path).expect("absolute local path should convert to URL");

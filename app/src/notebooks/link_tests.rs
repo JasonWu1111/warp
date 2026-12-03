@@ -172,7 +172,7 @@ fn test_resolve_bare_url() {
 }
 
 #[test]
-fn test_open_local_image_uses_system_generic_target() {
+fn test_open_local_image_uses_image_viewer_target() {
     App::test((), |mut app| async move {
         let base = tempdir().unwrap();
         let base_path = base.path();
@@ -201,7 +201,12 @@ fn test_open_local_image_uses_system_generic_target() {
                 line_col,
             } => {
                 assert_eq!(path, image_path);
-                assert_eq!(target, FileTarget::SystemGeneric);
+                assert_eq!(
+                    target,
+                    FileTarget::MediaViewer(
+                        crate::util::openable_file_type::EditorLayout::SplitPane
+                    )
+                );
                 assert_eq!(line_col, None);
             }
             other => panic!("Expected OpenFileWithTarget event, got {other:?}"),

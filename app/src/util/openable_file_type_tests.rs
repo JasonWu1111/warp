@@ -71,6 +71,47 @@ fn test_resolve_file_target_html_viewer_precedence() {
 
 #[test]
 #[cfg(feature = "local_fs")]
+fn test_resolve_file_target_media_viewer_precedence() {
+    for path in [
+        "screenshot.png",
+        "photo.JPG",
+        "demo.gif",
+        "banner.webp",
+        "logo.svg",
+        "icon.ico",
+        "recording.mp4",
+        "CLIP.MOV",
+        "capture.webm",
+        "demo.m4v",
+    ] {
+        for choice in [
+            EditorChoice::SystemDefault,
+            EditorChoice::Warp,
+            EditorChoice::ExternalEditor(Editor::VSCode),
+        ] {
+            let target = resolve_file_target_with_editor_choice(
+                Path::new(path),
+                choice,
+                false, /* prefer_markdown_viewer */
+                EditorLayout::SplitPane,
+                None,
+            );
+            assert_eq!(target, FileTarget::MediaViewer(EditorLayout::SplitPane));
+        }
+    }
+
+    let new_tab = resolve_file_target_with_editor_choice(
+        Path::new("recording.mp4"),
+        EditorChoice::Warp,
+        true,
+        EditorLayout::SplitPane,
+        Some(EditorLayout::NewTab),
+    );
+    assert_eq!(new_tab, FileTarget::MediaViewer(EditorLayout::NewTab));
+}
+
+#[test]
+#[cfg(feature = "local_fs")]
 fn test_resolve_file_target_warp_uses_default_layout() {
     let target = resolve_file_target_with_editor_choice(
         Path::new("data.txt"),
@@ -118,6 +159,7 @@ fn test_resolve_file_target_to_open_in_warp_never_leaves_warp() {
                 FileTarget::CodeEditor(_)
                     | FileTarget::MarkdownViewer(_)
                     | FileTarget::HtmlViewer(_)
+                    | FileTarget::MediaViewer(_)
             ),
             "{path} must resolve to an in-Warp surface, got {target:?}"
         );
@@ -128,7 +170,7 @@ fn test_resolve_file_target_to_open_in_warp_never_leaves_warp() {
 #[cfg(feature = "local_fs")]
 fn test_resolve_file_target_binary_is_system_generic() {
     let target = resolve_file_target_with_editor_choice(
-        Path::new("image.png"),
+        Path::new("archive.zip"),
         EditorChoice::Warp,
         true, /* prefer_markdown_viewer */
         EditorLayout::SplitPane,
@@ -142,7 +184,7 @@ fn test_resolve_file_target_binary_is_system_generic() {
 #[cfg(feature = "local_fs")]
 fn test_resolve_file_target_binary_uses_env_editor() {
     let target = resolve_file_target_with_editor_choice(
-        Path::new("image.png"),
+        Path::new("archive.zip"),
         EditorChoice::EnvEditor,
         true, /* prefer_markdown_viewer */
         EditorLayout::SplitPane,

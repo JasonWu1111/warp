@@ -127,3 +127,36 @@ fn test_extensionless_files() {
     assert!(!is_extensionless_text_file("unknown"));
     assert!(!is_extensionless_text_file("data"));
 }
+
+#[test]
+fn test_is_image_and_video_file() {
+    for path in [
+        "photo.png",
+        "photo.JPG",
+        "shot.jpeg",
+        "anim.gif",
+        "banner.webp",
+        "icon.svg",
+        "hero.avif",
+        "bitmap.bmp",
+        "favicon.ico",
+    ] {
+        assert!(is_image_file(path), "expected image: {path}");
+        assert!(is_previewable_media_file(path), "expected media: {path}");
+        assert!(!is_video_file(path), "expected non-video: {path}");
+    }
+    for path in ["demo.mp4", "CLIP.MP4", "screen.mov", "rec.webm", "clip.m4v"] {
+        assert!(is_video_file(path), "expected video: {path}");
+        assert!(is_previewable_media_file(path), "expected media: {path}");
+        assert!(!is_image_file(path), "expected non-image: {path}");
+        assert!(is_binary_file(path), "expected binary video: {path}");
+    }
+    for path in ["index.html", "README.md", "archive.zip", "noext"] {
+        assert!(!is_image_file(path), "expected non-image: {path}");
+        assert!(!is_video_file(path), "expected non-video: {path}");
+        assert!(
+            !is_previewable_media_file(path),
+            "expected non-media: {path}"
+        );
+    }
+}

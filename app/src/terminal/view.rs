@@ -19643,10 +19643,12 @@ impl TerminalView {
     }
 
     pub(super) fn open_terminal_url(&self, uri: &str, ctx: &mut ViewContext<Self>) {
-        let is_local_html_url = {
+        let is_local_drawer_url = {
             #[cfg(feature = "local_fs")]
             {
                 crate::workspace::view::right_panel::local_html_file_path_from_url(uri).is_some()
+                    || crate::workspace::view::right_panel::local_media_file_path_from_url(uri)
+                        .is_some()
             }
             #[cfg(not(feature = "local_fs"))]
             {
@@ -19654,7 +19656,7 @@ impl TerminalView {
             }
         };
         let should_open_in_drawer = ctx.supports_embedded_webview(ctx.window_id())
-            && (is_local_html_url
+            && (is_local_drawer_url
                 || (crate::workspace::view::right_panel::is_http_or_https_url(uri)
                     && *GeneralSettings::as_ref(ctx).open_links_in_drawer));
         if should_open_in_drawer {

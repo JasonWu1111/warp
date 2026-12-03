@@ -11,6 +11,8 @@ pub(crate) mod feature_intro_modal;
 pub mod file_search;
 pub(crate) mod free_ai_removal_modal;
 pub mod global_search;
+#[cfg(feature = "local_fs")]
+pub(crate) mod image_webview;
 pub(crate) mod launch_modal;
 pub(crate) mod left_panel;
 #[cfg(feature = "local_fs")]
@@ -552,7 +554,8 @@ use crate::workspace::view::right_panel::{
 };
 #[cfg(feature = "local_fs")]
 use crate::workspace::view::right_panel::{
-    DrawerFileRequest, DrawerFileTargetKind, file_url_for_local_path, local_html_file_path_from_url,
+    DrawerFileRequest, DrawerFileTargetKind, file_url_for_local_path,
+    local_html_file_path_from_url, local_media_file_path_from_url,
 };
 use crate::workspace::{ForkFromExchange, ForkedConversationDestination};
 use crate::workspaces::update_manager::TeamUpdateManager;
@@ -6866,6 +6869,31 @@ impl Workspace {
                     self.open_code(code_source, layout, line_col, open_as_preview, &[], ctx);
                 }
             }
+            FileTarget::MediaViewer(layout) => {
+                let is_text_openable =
+                    crate::util::openable_file_type::is_file_openable_in_warp(&path).is_some();
+                if (line_col.is_none() || !is_text_openable)
+                    && !path.is_dir()
+                    && self.should_open_file_in_right_drawer(layout, ctx)
+                    && ctx.supports_embedded_webview(ctx.window_id())
+                    && file_url_for_local_path(&path).is_some()
+                {
+                    self.open_file_in_right_drawer(
+                        DrawerFileRequest {
+                            location: LocalOrRemotePath::Local(path),
+                            kind: DrawerFileTargetKind::ImagePreview {
+                                code_source: is_text_openable.then_some(code_source),
+                            },
+                        },
+                        ctx,
+                    );
+                } else if is_text_openable {
+                    let open_as_preview = false;
+                    self.open_code(code_source, layout, line_col, open_as_preview, &[], ctx);
+                } else {
+                    ctx.open_file_path(&path);
+                }
+            }
             FileTarget::EnvEditor => {
                 let editor_value: Option<String> = self
                     .get_active_session(ctx)
@@ -10187,6 +10215,26 @@ impl Workspace {
             return;
         }
 
+        #[cfg(feature = "local_fs")]
+        if let Some(path) = local_media_file_path_from_url(&url) {
+            let code_source =
+                crate::util::openable_file_type::is_file_openable_in_warp(&path).map(|_| {
+                    CodeSource::Link {
+                        path: path.clone(),
+                        range_start: None,
+                        range_end: None,
+                    }
+                });
+            self.open_file_in_right_drawer(
+                DrawerFileRequest {
+                    location: LocalOrRemotePath::Local(path),
+                    kind: DrawerFileTargetKind::ImagePreview { code_source },
+                },
+                ctx,
+            );
+            return;
+        }
+
         let pane_group = self.active_tab_pane_group().clone();
         let pane_group_id = pane_group.id();
         let is_maximized = pane_group.as_ref(ctx).is_right_panel_maximized;
@@ -10258,6 +10306,15 @@ impl Workspace {
                 });
             }
             DrawerFileTargetKind::HtmlPreview { code_source, .. } => {
+                let pane = CodePane::new(code_source, None, ctx);
+                pane_group.update(ctx, |pg, ctx| {
+                    pg.add_pane_with_direction(Direction::Right, pane, true, ctx);
+                });
+            }
+            DrawerFileTargetKind::ImagePreview { code_source } => {
+                let Some(code_source) = code_source else {
+                    return false;
+                };
                 let pane = CodePane::new(code_source, None, ctx);
                 pane_group.update(ctx, |pg, ctx| {
                     pg.add_pane_with_direction(Direction::Right, pane, true, ctx);

@@ -249,7 +249,7 @@ pub fn should_show_open_in_warp_link(path: &Path, app: &AppContext) -> bool {
     use crate::notebooks::file::renders_in_warp_notebook_viewer;
     use crate::util::file::external_editor::EditorSettings;
     use crate::util::file::external_editor::settings::EditorChoice;
-    use crate::util::openable_file_type::is_html_file;
+    use crate::util::openable_file_type::{is_html_file, is_previewable_media_file};
 
     let settings = EditorSettings::as_ref(app);
 
@@ -259,6 +259,7 @@ pub fn should_show_open_in_warp_link(path: &Path, app: &AppContext) -> bool {
 
     !renders_in_warp_notebook_viewer(path)
         && !is_html_file(path)
+        && !is_previewable_media_file(path)
         && !is_binary_file(path)
         && !path.is_dir()
 }

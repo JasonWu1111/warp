@@ -23,6 +23,14 @@ const JUPYTER_NOTEBOOK_EXTENSION: &str = "ipynb";
 /// File extensions for HTML files.
 const HTML_EXTENSIONS: &[&str] = &["html", "htm"];
 
+/// File extensions for images previewable in the embedded WebView drawer.
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "ico",
+];
+
+/// File extensions for videos previewable in the embedded WebView drawer.
+const VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm"];
+
 /// Checks if a buffer appears to contain binary content.
 /// Returns true if the buffer appears to be binary, false if it appears to be text.
 pub fn is_buffer_binary(buffer: &[u8]) -> bool {
@@ -98,8 +106,10 @@ pub fn is_binary_file(path: impl AsRef<Path>) -> bool {
                         | "dylib"
                         | "mp3"
                         | "mp4"
+                        | "m4v"
                         | "avi"
                         | "mov"
+                        | "webm"
                         | "wmv"
                         | "flv"
                         | "mkv"
@@ -161,6 +171,30 @@ pub fn is_html_file(path: impl AsRef<Path>) -> bool {
             .iter()
             .any(|html_ext| ext.eq_ignore_ascii_case(html_ext))
     })
+}
+
+/// Returns true if `path` has an image file extension supported by the embedded image previewer.
+pub fn is_image_file(path: impl AsRef<Path>) -> bool {
+    path.as_ref().extension().is_some_and(|ext| {
+        IMAGE_EXTENSIONS
+            .iter()
+            .any(|img_ext| ext.eq_ignore_ascii_case(img_ext))
+    })
+}
+
+/// Returns true if `path` has a video file extension supported by the embedded media previewer.
+pub fn is_video_file(path: impl AsRef<Path>) -> bool {
+    path.as_ref().extension().is_some_and(|ext| {
+        VIDEO_EXTENSIONS
+            .iter()
+            .any(|vid_ext| ext.eq_ignore_ascii_case(vid_ext))
+    })
+}
+
+/// Returns true if `path` is a local image or video previewable in the embedded WebView drawer.
+pub fn is_previewable_media_file(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    is_image_file(path) || is_video_file(path)
 }
 
 /// Determines if a file is likely to be a text file based on its filename.

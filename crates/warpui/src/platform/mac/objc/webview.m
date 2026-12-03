@@ -36,7 +36,8 @@ static BOOL warp_is_inline_media_path(NSString *path) {
            [ext isEqualToString:@"webp"] || [ext isEqualToString:@"svg"] ||
            [ext isEqualToString:@"avif"] || [ext isEqualToString:@"bmp"] ||
            [ext isEqualToString:@"ico"] || [ext isEqualToString:@"mp4"] ||
-           [ext isEqualToString:@"webm"] || [ext isEqualToString:@"mov"];
+           [ext isEqualToString:@"m4v"] || [ext isEqualToString:@"webm"] ||
+           [ext isEqualToString:@"mov"];
 }
 
 static NSString *warp_mime_type_for_path(NSString *path) {
@@ -49,7 +50,7 @@ static NSString *warp_mime_type_for_path(NSString *path) {
     if ([ext isEqualToString:@"ico"]) return @"image/x-icon";
     if ([ext isEqualToString:@"avif"]) return @"image/avif";
     if ([ext isEqualToString:@"bmp"]) return @"image/bmp";
-    if ([ext isEqualToString:@"mp4"]) return @"video/mp4";
+    if ([ext isEqualToString:@"mp4"] || [ext isEqualToString:@"m4v"]) return @"video/mp4";
     if ([ext isEqualToString:@"webm"]) return @"video/webm";
     if ([ext isEqualToString:@"mov"]) return @"video/quicktime";
     if ([ext isEqualToString:@"css"]) return @"text/css; charset=utf-8";
@@ -196,13 +197,73 @@ static SEL warp_webview_edit_selector_for_event(NSEvent *event) {
     return self;
 }
 
+static BOOL warp_parse_byte_range(NSString *rangeHeader, unsigned long long totalLength,
+                                  unsigned long long *outStart, unsigned long long *outEnd) {
+    if (!rangeHeader || totalLength == 0 || ![rangeHeader hasPrefix:@"bytes="]) {
+        return NO;
+    }
+    NSString *spec = [[rangeHeader substringFromIndex:6]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSRange comma = [spec rangeOfString:@","];
+    if (comma.location != NSNotFound) {
+        spec = [spec substringToIndex:comma.location];
+    }
+    NSRange dash = [spec rangeOfString:@"-"];
+    if (dash.location == NSNotFound) {
+        return NO;
+    }
+    NSString *startPart = [[spec substringToIndex:dash.location]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    NSString *endPart = [[spec substringFromIndex:dash.location + 1]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+
+    unsigned long long start = 0;
+    unsigned long long end = totalLength - 1;
+    if (startPart.length == 0) {
+        if (endPart.length == 0) {
+            return NO;
+        }
+        unsigned long long suffixLen = strtoull(endPart.UTF8String, NULL, 10);
+        if (suffixLen == 0) {
+            return NO;
+        }
+        start = suffixLen >= totalLength ? 0 : (totalLength - suffixLen);
+    } else {
+        start = strtoull(startPart.UTF8String, NULL, 10);
+        if (start >= totalLength) {
+            return NO;
+        }
+        if (endPart.length > 0) {
+            end = strtoull(endPart.UTF8String, NULL, 10);
+            if (end >= totalLength) {
+                end = totalLength - 1;
+            }
+            if (end < start) {
+                return NO;
+            }
+        } else {
+            // Cap open-ended ranges so AVFoundation / <video> scrubs large files without reading
+            // the entire video into memory at once.
+            const unsigned long long kMaxOpenRangeChunk = 4ULL * 1024ULL * 1024ULL;
+            if (totalLength - start > kMaxOpenRangeChunk) {
+                end = start + kMaxOpenRangeChunk - 1;
+            }
+        }
+    }
+
+    *outStart = start;
+    *outEnd = end;
+    return YES;
+}
+
 - (void)webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {
     (void)webView;
     NSURL *url = urlSchemeTask.request.URL;
     NSString *rawPath = url.path;
     NSString *allowedRoot = self.owner.allowedRootPath;
 
-    NSData *fileData = nil;
+    NSString *resolvedFilePath = nil;
+    unsigned long long totalLength = 0;
     NSString *mimeType = @"application/octet-stream";
 
     if (rawPath.length > 0 && allowedRoot.length > 0) {
@@ -217,17 +278,95 @@ static SEL warp_webview_edit_selector_for_event(NSEvent *event) {
             [resolvedPath isEqualToString:resolvedRoot] || [resolvedPath hasPrefix:rootPrefix];
         if (allowed) {
             BOOL isDir = NO;
-            if ([[NSFileManager defaultManager] fileExistsAtPath:resolvedPath isDirectory:&isDir] &&
-                !isDir) {
-                fileData = [NSData dataWithContentsOfFile:resolvedPath];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if ([fm fileExistsAtPath:resolvedPath isDirectory:&isDir] && !isDir) {
+                NSDictionary<NSFileAttributeKey, id> *attrs =
+                    [fm attributesOfItemAtPath:resolvedPath error:nil];
+                totalLength = [attrs[NSFileSize] unsignedLongLongValue];
+                resolvedFilePath = resolvedPath;
                 mimeType = warp_mime_type_for_path(resolvedPath);
             }
         }
     }
 
+    if (!resolvedFilePath) {
+        NSHTTPURLResponse *response = [[[NSHTTPURLResponse alloc]
+             initWithURL:url
+              statusCode:404
+             HTTPVersion:@"HTTP/1.1"
+            headerFields:@{@"Content-Type" : @"text/plain"}] autorelease];
+        [urlSchemeTask didReceiveResponse:response];
+        [urlSchemeTask didReceiveData:[NSData data]];
+        [urlSchemeTask didFinish];
+        return;
+    }
+
+    NSString *rangeHeader = [urlSchemeTask.request valueForHTTPHeaderField:@"Range"];
+    if (rangeHeader.length > 0) {
+        unsigned long long start = 0;
+        unsigned long long end = 0;
+        if (!warp_parse_byte_range(rangeHeader, totalLength, &start, &end)) {
+            NSDictionary<NSString *, NSString *> *headers = @{
+                @"Content-Range" : [NSString stringWithFormat:@"bytes */%llu", totalLength],
+                @"Accept-Ranges" : @"bytes",
+                @"Access-Control-Allow-Origin" : @"*",
+            };
+            NSHTTPURLResponse *response =
+                [[[NSHTTPURLResponse alloc] initWithURL:url
+                                             statusCode:416
+                                            HTTPVersion:@"HTTP/1.1"
+                                           headerFields:headers] autorelease];
+            [urlSchemeTask didReceiveResponse:response];
+            [urlSchemeTask didReceiveData:[NSData data]];
+            [urlSchemeTask didFinish];
+            return;
+        }
+
+        NSFileHandle *handle = [NSFileHandle fileHandleForReadingAtPath:resolvedFilePath];
+        NSData *sliceData = nil;
+        if (handle) {
+            @try {
+                [handle seekToFileOffset:start];
+                NSUInteger lengthToRead = (NSUInteger)(end - start + 1);
+                sliceData = [handle readDataOfLength:lengthToRead];
+            } @catch (NSException *exception) {
+                (void)exception;
+                sliceData = nil;
+            } @finally {
+                [handle closeFile];
+            }
+        }
+
+        if (sliceData) {
+            unsigned long long actualEnd =
+                sliceData.length > 0 ? (start + (unsigned long long)sliceData.length - 1) : start;
+            NSDictionary<NSString *, NSString *> *headers = @{
+                @"Content-Type" : mimeType,
+                @"Accept-Ranges" : @"bytes",
+                @"Content-Range" : [NSString
+                    stringWithFormat:@"bytes %llu-%llu/%llu", start, actualEnd, totalLength],
+                @"Content-Length" :
+                    [NSString stringWithFormat:@"%lu", (unsigned long)sliceData.length],
+                @"Cache-Control" : @"no-cache",
+                @"Access-Control-Allow-Origin" : @"*",
+            };
+            NSHTTPURLResponse *response =
+                [[[NSHTTPURLResponse alloc] initWithURL:url
+                                             statusCode:206
+                                            HTTPVersion:@"HTTP/1.1"
+                                           headerFields:headers] autorelease];
+            [urlSchemeTask didReceiveResponse:response];
+            [urlSchemeTask didReceiveData:sliceData];
+            [urlSchemeTask didFinish];
+            return;
+        }
+    }
+
+    NSData *fileData = [NSData dataWithContentsOfFile:resolvedFilePath];
     if (fileData) {
         NSDictionary<NSString *, NSString *> *headers = @{
             @"Content-Type" : mimeType,
+            @"Accept-Ranges" : @"bytes",
             @"Content-Length" : [NSString stringWithFormat:@"%lu", (unsigned long)fileData.length],
             @"Cache-Control" : @"no-cache",
             @"Access-Control-Allow-Origin" : @"*",
@@ -412,6 +551,7 @@ static SEL warp_webview_edit_selector_for_event(NSEvent *event) {
         config.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
         config.applicationNameForUserAgent = @"Version/17.0 Safari/605.1.15";
         config.preferences.javaScriptCanOpenWindowsAutomatically = YES;
+        config.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
         [config setURLSchemeHandler:_localSchemeHandler forURLScheme:kWarpLocalScheme];
 
         WKWebView *webView = [[WarpWebView alloc] initWithFrame:NSZeroRect configuration:config];

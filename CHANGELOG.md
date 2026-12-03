@@ -4,6 +4,12 @@ All notable personal customizations and releases of **WarpX** (on branch `my-war
 
 ## [0.1.5] - 2026-12-03
 
+### Added
+- **Local image & video preview in right drawer**:
+  - Routes local images (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.svg`, `.avif`, `.bmp`, `.ico`) and videos (`.mp4`, `.m4v`, `.mov`, `.webm`) to the embedded WebView right drawer by default across terminal paths, `file://` URLs, File Tree, Find Files, Markdown links, AI blocks, and system URIs (`FileTarget::MediaViewer`).
+  - Streams local media through `warpx-local://` with HTTP `Range` (`206 Partial Content`) support in `WarpLocalSchemeHandler` for smooth video playback and scrubbing without loading full video files into memory.
+  - Provides theme-synced interactive controls: image zoom/pan (`Fit` / `1:1` / double-click / pinch), checkerboard/dark/light backdrop toggle, resolution & file size HUD, `.svg` `Rendered | Raw` source toggle, video playback speed/loop/mute controls, cache-busting reload, and external app open (`Preview.app` / QuickTime).
+
 ### Improved
 - **Low-latency Mobile Remote Control Cloud Relay sync**:
   - Replaced fixed `700ms` active polling in the WarpX relay client with an event-driven PTY subscriber that stays zero-lock / zero-upload while idle and coalesces live terminal output at `30ms` (interactive burst after commands or pane switches) / `120ms` (~8 FPS streaming).

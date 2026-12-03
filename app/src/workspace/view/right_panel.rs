@@ -100,6 +100,7 @@ use crate::util::bindings::{CustomAction, keybinding_name_to_display_string};
 #[cfg(feature = "local_fs")]
 use crate::util::openable_file_type::{
     FileTarget, is_file_openable_in_warp, is_html_file, is_jupyter_notebook_file, is_markdown_file,
+    is_previewable_media_file, is_video_file,
 };
 use crate::util::path::{display_name_with_host, display_path_with_host};
 use crate::view_components::action_button::{ActionButton, PaneHeaderTheme};
@@ -113,6 +114,11 @@ use crate::view_components::{MarkdownToggleEvent, MarkdownToggleView};
 #[cfg(feature = "local_fs")]
 use crate::workspace::ActiveSession;
 use crate::workspace::view::TOGGLE_RIGHT_PANEL_BINDING_NAME;
+#[cfg(feature = "local_fs")]
+use crate::workspace::view::image_webview::{
+    allowed_root_for_local_image, image_format_label, render_image_preview_document,
+    render_video_preview_document,
+};
 #[cfg(feature = "local_fs")]
 use crate::workspace::view::markdown_webview::{
     MarkdownThemeColors, allowed_root_for_local_markdown, local_markdown_base_url,
@@ -711,6 +717,18 @@ pub fn local_html_file_path_from_url(url: &str) -> Option<PathBuf> {
     is_html_file(&path).then_some(path)
 }
 
+/// Returns the local file path if `url` is a `file://` URL pointing to a previewable image or
+/// video file.
+#[cfg(feature = "local_fs")]
+pub fn local_media_file_path_from_url(url: &str) -> Option<PathBuf> {
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "file" {
+        return None;
+    }
+    let path = parsed.to_file_path().ok()?;
+    is_previewable_media_file(&path).then_some(path)
+}
+
 /// Converts a local filesystem path into a percent-encoded `file://` URL string.
 #[cfg(feature = "local_fs")]
 pub fn file_url_for_local_path(path: &Path) -> Option<String> {
@@ -769,6 +787,9 @@ pub enum DrawerFileTargetKind {
         code_source: CodeSource,
         initial_url: Option<String>,
     },
+    ImagePreview {
+        code_source: Option<CodeSource>,
+    },
 }
 
 #[cfg(feature = "local_fs")]
@@ -807,6 +828,15 @@ enum DrawerFileContent {
         file_url: String,
         code_source: CodeSource,
         mode_toggle: ViewHandle<MarkdownToggleView>,
+    },
+    ImagePreview {
+        webview_id: u64,
+        file_url: String,
+        image_url: String,
+        allowed_root: String,
+        reload_generation: u64,
+        code_source: Option<CodeSource>,
+        mode_toggle: Option<ViewHandle<MarkdownToggleView>>,
     },
 }
 
@@ -914,7 +944,8 @@ impl DrawerFileState {
             }
             DrawerFileContent::Markdown { .. }
             | DrawerFileContent::MarkdownPreview { .. }
-            | DrawerFileContent::HtmlPreview { .. } => false,
+            | DrawerFileContent::HtmlPreview { .. }
+            | DrawerFileContent::ImagePreview { .. } => false,
         }
     }
 
@@ -925,7 +956,8 @@ impl DrawerFileState {
                 .active_tab_shows_unsaved_indicator(app),
             DrawerFileContent::Markdown { .. }
             | DrawerFileContent::MarkdownPreview { .. }
-            | DrawerFileContent::HtmlPreview { .. } => false,
+            | DrawerFileContent::HtmlPreview { .. }
+            | DrawerFileContent::ImagePreview { .. } => false,
         }
     }
 
@@ -963,6 +995,11 @@ impl DrawerFileState {
                 code_source: code_source.clone(),
                 initial_url: Some(file_url.clone()),
             },
+            DrawerFileContent::ImagePreview { code_source, .. } => {
+                DrawerFileTargetKind::ImagePreview {
+                    code_source: code_source.clone(),
+                }
+            }
         };
         DrawerFileRequest {
             location: self.location.clone(),
@@ -1401,7 +1438,8 @@ impl RightPanelView {
             #[cfg(feature = "local_fs")]
             RightPanelMode::FileViewer => match &self.active_drawer_file()?.content {
                 DrawerFileContent::HtmlPreview { webview_id, .. }
-                | DrawerFileContent::MarkdownPreview { webview_id, .. } => Some(*webview_id),
+                | DrawerFileContent::MarkdownPreview { webview_id, .. }
+                | DrawerFileContent::ImagePreview { webview_id, .. } => Some(*webview_id),
                 DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => None,
             },
             #[cfg(not(feature = "local_fs"))]
@@ -1423,6 +1461,9 @@ impl RightPanelView {
                     file_url,
                     ..
                 } => (*webview_id, file_url),
+                DrawerFileContent::ImagePreview { file_url, .. } => {
+                    return (!file_url.is_empty()).then(|| file_url.clone());
+                }
                 DrawerFileContent::Code { .. }
                 | DrawerFileContent::Markdown { .. }
                 | DrawerFileContent::MarkdownPreview { .. } => {
@@ -1625,7 +1666,8 @@ impl RightPanelView {
                     view.cleanup_all_tabs(ctx);
                 });
             }
-            DrawerFileContent::HtmlPreview { webview_id, .. } => {
+            DrawerFileContent::HtmlPreview { webview_id, .. }
+            | DrawerFileContent::ImagePreview { webview_id, .. } => {
                 ctx.webview_destroy(self.window_id, webview_id);
             }
             DrawerFileContent::MarkdownPreview {
@@ -1731,27 +1773,92 @@ impl RightPanelView {
     }
 
     #[cfg(feature = "local_fs")]
+    fn load_image_into_webview(
+        window_id: WindowId,
+        webview_id: u64,
+        location: &LocalOrRemotePath,
+        image_url: &str,
+        allowed_root: &str,
+        reload_generation: u64,
+        app: &AppContext,
+    ) {
+        if image_url.is_empty() {
+            return;
+        }
+        let title = display_name_with_host(location, app);
+        let (is_video, format_label, file_size_bytes) = location
+            .to_local_path()
+            .map(|p| {
+                let size = std::fs::metadata(p).ok().map(|m| m.len());
+                (is_video_file(p), image_format_label(p), size)
+            })
+            .unwrap_or_else(|| (false, "MEDIA".to_owned(), None));
+        let theme = MarkdownThemeColors::from_appearance(Appearance::as_ref(app));
+        let html = if is_video {
+            render_video_preview_document(
+                image_url,
+                &title,
+                &format_label,
+                file_size_bytes,
+                reload_generation,
+                &theme,
+            )
+        } else {
+            render_image_preview_document(
+                image_url,
+                &title,
+                &format_label,
+                file_size_bytes,
+                reload_generation,
+                &theme,
+            )
+        };
+        app.webview_load_html(window_id, webview_id, &html, image_url, allowed_root);
+    }
+
+    #[cfg(feature = "local_fs")]
     fn refresh_markdown_previews_for_theme(&self, ctx: &mut ViewContext<Self>) {
         for state in self.drawer_files.values() {
-            if let DrawerFileContent::MarkdownPreview {
-                webview_id,
-                last_markdown,
-                base_url,
-                allowed_root,
-                ..
-            } = &state.content
-                && !last_markdown.is_empty()
-            {
-                let title = display_name_with_host(&state.location, ctx);
-                Self::load_markdown_into_webview(
-                    self.window_id,
-                    *webview_id,
+            match &state.content {
+                DrawerFileContent::MarkdownPreview {
+                    webview_id,
                     last_markdown,
-                    &title,
-                    (base_url, allowed_root),
-                    None,
-                    ctx,
-                );
+                    base_url,
+                    allowed_root,
+                    ..
+                } if !last_markdown.is_empty() => {
+                    let title = display_name_with_host(&state.location, ctx);
+                    Self::load_markdown_into_webview(
+                        self.window_id,
+                        *webview_id,
+                        last_markdown,
+                        &title,
+                        (base_url, allowed_root),
+                        None,
+                        ctx,
+                    );
+                }
+                DrawerFileContent::ImagePreview {
+                    webview_id,
+                    image_url,
+                    allowed_root,
+                    reload_generation,
+                    ..
+                } => {
+                    Self::load_image_into_webview(
+                        self.window_id,
+                        *webview_id,
+                        &state.location,
+                        image_url,
+                        allowed_root,
+                        *reload_generation,
+                        ctx,
+                    );
+                }
+                DrawerFileContent::Code { .. }
+                | DrawerFileContent::Markdown { .. }
+                | DrawerFileContent::MarkdownPreview { .. }
+                | DrawerFileContent::HtmlPreview { .. } => {}
             }
         }
     }
@@ -1812,6 +1919,17 @@ impl RightPanelView {
                         },
                         initial_url: None,
                     },
+                })
+            } else if is_previewable_media_file(&target_path) {
+                let code_source =
+                    is_file_openable_in_warp(&target_path).map(|_| CodeSource::Link {
+                        path: target_path.clone(),
+                        range_start: None,
+                        range_end: None,
+                    });
+                Some(DrawerFileRequest {
+                    location: LocalOrRemotePath::Local(target_path),
+                    kind: DrawerFileTargetKind::ImagePreview { code_source },
                 })
             } else if target_path.is_file() && is_file_openable_in_warp(&target_path).is_some() {
                 Some(DrawerFileRequest {
@@ -1946,9 +2064,12 @@ impl RightPanelView {
                     }
                     CodeViewEvent::Pane(_) | CodeViewEvent::RunTabConfigSkill { .. } => {}
                 });
-                let html_mode_toggle = if location.to_local_path().is_some_and(is_html_file)
-                    && ctx.supports_embedded_webview(self.window_id)
+                let html_mode_toggle = if ctx.supports_embedded_webview(self.window_id)
+                    && location
+                        .to_local_path()
+                        .is_some_and(|p| is_html_file(p) || is_previewable_media_file(p))
                 {
+                    let is_html = location.to_local_path().is_some_and(is_html_file);
                     let toggle = ctx.add_typed_action_view(|ctx| {
                         MarkdownToggleView::new(MarkdownDisplayMode::Raw, ctx)
                     });
@@ -1957,12 +2078,19 @@ impl RightPanelView {
                     ctx.subscribe_to_view(&toggle, move |me, _, event, ctx| {
                         let MarkdownToggleEvent::ModeSelected(mode) = event;
                         if *mode == MarkdownDisplayMode::Rendered {
-                            let next_request = DrawerFileRequest {
-                                location: location_for_toggle.clone(),
-                                kind: DrawerFileTargetKind::HtmlPreview {
+                            let kind = if is_html {
+                                DrawerFileTargetKind::HtmlPreview {
                                     code_source: source_for_toggle.clone(),
                                     initial_url: None,
-                                },
+                                }
+                            } else {
+                                DrawerFileTargetKind::ImagePreview {
+                                    code_source: Some(source_for_toggle.clone()),
+                                }
+                            };
+                            let next_request = DrawerFileRequest {
+                                location: location_for_toggle.clone(),
+                                kind,
                             };
                             me.open_file_in_drawer(pane_group_id, next_request, ctx);
                         }
@@ -2131,6 +2259,63 @@ impl RightPanelView {
                     mode_toggle,
                 }
             }
+            DrawerFileTargetKind::ImagePreview { code_source } => {
+                let webview_id = self.next_webview_id;
+                self.next_webview_id = self.next_webview_id.saturating_add(1);
+                let file_url = location
+                    .to_local_path()
+                    .and_then(file_url_for_local_path)
+                    .unwrap_or_default();
+                let image_url = location
+                    .to_local_path()
+                    .and_then(local_markdown_base_url)
+                    .unwrap_or_default();
+                let allowed_root = location
+                    .to_local_path()
+                    .and_then(allowed_root_for_local_image)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let reload_generation = 0;
+                Self::load_image_into_webview(
+                    self.window_id,
+                    webview_id,
+                    &location,
+                    &image_url,
+                    &allowed_root,
+                    reload_generation,
+                    ctx,
+                );
+                let mode_toggle = code_source.as_ref().map(|source| {
+                    let toggle = ctx.add_typed_action_view(|ctx| {
+                        MarkdownToggleView::new(MarkdownDisplayMode::Rendered, ctx)
+                    });
+                    let location_for_toggle = location.clone();
+                    let source_for_toggle = source.clone();
+                    ctx.subscribe_to_view(&toggle, move |me, _, event, ctx| {
+                        let MarkdownToggleEvent::ModeSelected(mode) = event;
+                        if *mode == MarkdownDisplayMode::Raw {
+                            let next_request = DrawerFileRequest {
+                                location: location_for_toggle.clone(),
+                                kind: DrawerFileTargetKind::Code {
+                                    source: source_for_toggle.clone(),
+                                    line_col: None,
+                                },
+                            };
+                            me.replace_drawer_file_now(pane_group_id, next_request, ctx);
+                        }
+                    });
+                    toggle
+                });
+                DrawerFileContent::ImagePreview {
+                    webview_id,
+                    file_url,
+                    image_url,
+                    allowed_root,
+                    reload_generation,
+                    code_source,
+                    mode_toggle,
+                }
+            }
         };
 
         DrawerFileState {
@@ -2149,7 +2334,9 @@ impl RightPanelView {
             DrawerFileContent::Markdown { notebook_view, .. } => {
                 ctx.focus(notebook_view);
             }
-            DrawerFileContent::MarkdownPreview { .. } | DrawerFileContent::HtmlPreview { .. } => {}
+            DrawerFileContent::MarkdownPreview { .. }
+            | DrawerFileContent::HtmlPreview { .. }
+            | DrawerFileContent::ImagePreview { .. } => {}
         }
     }
 
@@ -2207,6 +2394,9 @@ impl RightPanelView {
                     ) | (
                         DrawerFileContent::HtmlPreview { .. },
                         DrawerFileTargetKind::HtmlPreview { .. }
+                    ) | (
+                        DrawerFileContent::ImagePreview { .. },
+                        DrawerFileTargetKind::ImagePreview { .. }
                     )
                 );
                 if same_kind {
@@ -2269,6 +2459,27 @@ impl RightPanelView {
                             } else {
                                 ctx.webview_reload(self.window_id, *webview_id);
                             }
+                        }
+                        (
+                            DrawerFileContent::ImagePreview {
+                                webview_id,
+                                image_url,
+                                allowed_root,
+                                reload_generation,
+                                ..
+                            },
+                            DrawerFileTargetKind::ImagePreview { .. },
+                        ) => {
+                            *reload_generation = reload_generation.saturating_add(1);
+                            Self::load_image_into_webview(
+                                self.window_id,
+                                *webview_id,
+                                &existing.location,
+                                image_url,
+                                allowed_root,
+                                *reload_generation,
+                                ctx,
+                            );
                         }
                         _ => {}
                     }
@@ -3009,7 +3220,8 @@ impl RightPanelView {
 
         let preview_web_state = match &state.content {
             DrawerFileContent::HtmlPreview { webview_id, .. }
-            | DrawerFileContent::MarkdownPreview { webview_id, .. } => {
+            | DrawerFileContent::MarkdownPreview { webview_id, .. }
+            | DrawerFileContent::ImagePreview { webview_id, .. } => {
                 let mut web_state = app.webview_state(self.window_id, *webview_id);
                 web_state.can_go_back = web_state.can_go_back || self.drawer_has_back_history();
                 web_state.can_go_forward =
@@ -3018,7 +3230,10 @@ impl RightPanelView {
             }
             DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => None,
         };
-        let show_external_browser = matches!(state.content, DrawerFileContent::HtmlPreview { .. });
+        let show_external_browser = matches!(
+            state.content,
+            DrawerFileContent::HtmlPreview { .. } | DrawerFileContent::ImagePreview { .. }
+        );
         let show_history_only_nav = preview_web_state.is_none()
             && (self.drawer_has_back_history() || self.drawer_has_forward_history());
 
@@ -3125,6 +3340,7 @@ impl RightPanelView {
             }
             DrawerFileContent::MarkdownPreview { mode_toggle, .. }
             | DrawerFileContent::HtmlPreview { mode_toggle, .. } => Some(mode_toggle),
+            DrawerFileContent::ImagePreview { mode_toggle, .. } => mode_toggle.as_ref(),
         };
 
         let mut right_section = Vec::new();
@@ -3185,7 +3401,8 @@ impl RightPanelView {
                 ChildView::new(notebook_view).finish()
             }
             DrawerFileContent::MarkdownPreview { webview_id, .. }
-            | DrawerFileContent::HtmlPreview { webview_id, .. } => {
+            | DrawerFileContent::HtmlPreview { webview_id, .. }
+            | DrawerFileContent::ImagePreview { webview_id, .. } => {
                 NativeWebViewSurface::new(*webview_id).finish()
             }
         };
@@ -4756,29 +4973,54 @@ impl TypedActionView for RightPanelView {
                 if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
                     && let Some(pane_group_id) = self.active_pane_group.as_ref().map(|pg| pg.id())
                     && let Some(state) = self.drawer_files.get_mut(&pane_group_id)
-                    && let DrawerFileContent::MarkdownPreview {
-                        webview_id,
-                        last_markdown,
-                        base_url,
-                        allowed_root,
-                        ..
-                    } = &mut state.content
                 {
-                    let title = display_name_with_host(&state.location, ctx);
-                    if let Some(local_path) = state.location.to_local_path()
-                        && let Ok(fresh) = std::fs::read_to_string(local_path)
-                    {
-                        *last_markdown = fresh;
+                    match &mut state.content {
+                        DrawerFileContent::MarkdownPreview {
+                            webview_id,
+                            last_markdown,
+                            base_url,
+                            allowed_root,
+                            ..
+                        } => {
+                            let title = display_name_with_host(&state.location, ctx);
+                            if let Some(local_path) = state.location.to_local_path()
+                                && let Ok(fresh) = std::fs::read_to_string(local_path)
+                            {
+                                *last_markdown = fresh;
+                            }
+                            Self::load_markdown_into_webview(
+                                self.window_id,
+                                *webview_id,
+                                last_markdown,
+                                &title,
+                                (base_url, allowed_root),
+                                None,
+                                ctx,
+                            );
+                        }
+                        DrawerFileContent::ImagePreview {
+                            webview_id,
+                            image_url,
+                            allowed_root,
+                            reload_generation,
+                            ..
+                        } => {
+                            *reload_generation = reload_generation.saturating_add(1);
+                            Self::load_image_into_webview(
+                                self.window_id,
+                                *webview_id,
+                                &state.location,
+                                image_url,
+                                allowed_root,
+                                *reload_generation,
+                                ctx,
+                            );
+                        }
+                        DrawerFileContent::HtmlPreview { webview_id, .. } => {
+                            ctx.webview_reload(self.window_id, *webview_id);
+                        }
+                        DrawerFileContent::Code { .. } | DrawerFileContent::Markdown { .. } => {}
                     }
-                    Self::load_markdown_into_webview(
-                        self.window_id,
-                        *webview_id,
-                        last_markdown,
-                        &title,
-                        (base_url, allowed_root),
-                        None,
-                        ctx,
-                    );
                 } else if let Some(webview_id) = self.active_webview_id(ctx) {
                     ctx.webview_reload(self.window_id, webview_id);
                 }
@@ -4789,6 +5031,15 @@ impl TypedActionView for RightPanelView {
                 }
             }
             RightPanelAction::WebOpenExternal => {
+                #[cfg(feature = "local_fs")]
+                if self.active_panel_mode(ctx) == RightPanelMode::FileViewer
+                    && let Some(state) = self.active_drawer_file()
+                    && matches!(state.content, DrawerFileContent::ImagePreview { .. })
+                    && let Some(local_path) = state.location.to_local_path()
+                {
+                    ctx.open_file_path(local_path);
+                    return;
+                }
                 if let Some(url) = self.active_web_url(ctx) {
                     ctx.open_url(&url);
                 }
@@ -4804,7 +5055,8 @@ impl TypedActionView for RightPanelView {
                             DrawerFileContent::Code { code_view, .. } => Some(code_view.clone()),
                             DrawerFileContent::Markdown { .. }
                             | DrawerFileContent::MarkdownPreview { .. }
-                            | DrawerFileContent::HtmlPreview { .. } => None,
+                            | DrawerFileContent::HtmlPreview { .. }
+                            | DrawerFileContent::ImagePreview { .. } => None,
                         });
                 if let Some(code_view) = code_view {
                     let right_panel_handle = ctx.handle();
@@ -4858,7 +5110,8 @@ impl TypedActionView for RightPanelView {
                             .or_else(|| html_mode_toggle.clone()),
                         DrawerFileContent::Markdown { .. }
                         | DrawerFileContent::MarkdownPreview { .. }
-                        | DrawerFileContent::HtmlPreview { .. } => None,
+                        | DrawerFileContent::HtmlPreview { .. }
+                        | DrawerFileContent::ImagePreview { .. } => None,
                     };
                     if let Some(toggle) = mode_toggle {
                         toggle.update(ctx, |view, ctx| {

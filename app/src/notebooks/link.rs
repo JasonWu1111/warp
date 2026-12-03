@@ -19,7 +19,7 @@ use crate::uri::parse_url_paths::{WarpWebLink, get_item_data_from_warp_link};
 #[cfg(feature = "local_fs")]
 use crate::util::file::external_editor::EditorSettings;
 #[cfg(feature = "local_fs")]
-use crate::util::openable_file_type::{FileTarget, is_supported_image_file, resolve_file_target};
+use crate::util::openable_file_type::{FileTarget, resolve_file_target};
 use crate::workspace::ActiveSession;
 
 #[cfg(test)]
@@ -365,22 +365,13 @@ fn open_file(
 ) {
     #[cfg(feature = "local_fs")]
     {
-        // Images are safe to open with the system default viewer.
-        if is_supported_image_file(&path) {
-            ctx.emit(LinkEvent::OpenFileWithTarget {
-                path,
-                target: FileTarget::SystemGeneric,
-                line_col: line_and_column,
-            });
-            return;
-        }
-
         let settings = EditorSettings::as_ref(ctx);
         let target = resolve_file_target(&path, settings, None);
         match target {
             // Safe targets: open in a viewer/editor that won't execute the file.
             FileTarget::MarkdownViewer(_)
             | FileTarget::HtmlViewer(_)
+            | FileTarget::MediaViewer(_)
             | FileTarget::CodeEditor(_)
             | FileTarget::ExternalEditor(_)
             | FileTarget::EnvEditor => {
