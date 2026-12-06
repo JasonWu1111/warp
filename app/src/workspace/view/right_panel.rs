@@ -5163,6 +5163,9 @@ impl TypedActionView for RightPanelView {
     }
 }
 
+const DRAWER_DRAGBAR_WIDTH: f32 = 12.0;
+const DRAWER_DRAGBAR_OFFSET: f32 = 6.0;
+
 impl View for RightPanelView {
     fn ui_name() -> &'static str {
         "RightPanelView"
@@ -5175,12 +5178,17 @@ impl View for RightPanelView {
             return Shrinkable::new(1.0, panel_content).finish();
         }
 
+        let appearance = Appearance::as_ref(app);
+        let theme = appearance.theme();
         let drag_side = match self.panel_position {
             super::PanelPosition::Left => DragBarSide::Right,
             super::PanelPosition::Right => DragBarSide::Left,
         };
         let resizable = Resizable::new(self.resizable_state_handle.clone(), panel_content)
             .with_dragbar_side(drag_side)
+            .with_dragbar_width(DRAWER_DRAGBAR_WIDTH)
+            .with_dragbar_offset(DRAWER_DRAGBAR_OFFSET)
+            .with_dragbar_hover_color(theme.accent().into_solid().into())
             .on_resize(move |ctx, _| {
                 ctx.notify();
             })
@@ -5192,8 +5200,6 @@ impl View for RightPanelView {
             .finish();
 
         if self.display_mode == RightDrawerDisplayMode::Overlay {
-            let appearance = Appearance::as_ref(app);
-            let theme = appearance.theme();
             let styled = Container::new(resizable)
                 .with_background(theme.background())
                 .with_border(Border::left(1.0).with_border_fill(theme.outline()))
