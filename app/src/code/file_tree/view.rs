@@ -21,12 +21,15 @@ use warp_core::{HostId, send_telemetry_from_ctx};
 use warp_util::path::LineAndColumnArg;
 use warp_util::standardized_path::StandardizedPath;
 use warpui::clipboard::ClipboardContent;
+use warpui::elements::new_scrollable::{
+    AxisConfiguration, DualAxisConfig, NewScrollableElement, ScrollableAppearance,
+};
 use warpui::elements::{
     AcceptedByDropTarget, Align, ChildAnchor, ChildView, Clipped, ConstrainedBox, Container,
-    CrossAxisAlignment, Dismiss, Draggable, DraggableState, Empty, Flex, FormattedTextElement,
-    Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle, OffsetPositioning, ParentAnchor,
-    ParentElement, ParentOffsetBounds, Percentage, Rect, SavePosition, ScrollStateHandle,
-    Scrollable, ScrollableElement, ScrollbarWidth, Shrinkable, Stack, Text, UniformList,
+    CrossAxisAlignment, Dismiss, Draggable, DraggableState, Empty, Expanded, Flex,
+    FormattedTextElement, Hoverable, MainAxisAlignment, MainAxisSize, MouseStateHandle,
+    NewScrollable, OffsetPositioning, ParentAnchor, ParentElement, ParentOffsetBounds, Percentage,
+    Rect, SavePosition, ScrollStateHandle, ScrollbarWidth, Shrinkable, Stack, Text, UniformList,
     UniformListState,
 };
 use warpui::fonts::{Properties, Style, Weight};
@@ -175,6 +178,7 @@ pub fn init(app: &mut AppContext) {
 const ITEM_FONT_SIZE: f32 = 14.;
 const FOLDER_INDENT: f32 = 16.; // Indentation per folder level
 const ITEM_PADDING: f32 = 4.;
+const INLINE_EDITOR_WIDTH: f32 = 200.;
 
 /// Represents a single item in the flattened file tree list.
 /// This is used to store the necessary information for rendering each item
@@ -253,8 +257,10 @@ pub struct FileTreeView {
     selected_item: Option<FileTreeIdentifier>,
     /// State for the UniformList
     list_state: UniformListState,
-    /// Scroll state handle for the NewScrollable wrapper
-    scroll_state: ScrollStateHandle,
+    /// Vertical scroll state handle for the NewScrollable wrapper
+    vertical_scroll_state: ScrollStateHandle,
+    /// Horizontal scroll state handle for the NewScrollable wrapper
+    horizontal_scroll_state: ScrollStateHandle,
     /// Weak view handle for the FilePicker
     view_handle: WeakViewHandle<Self>,
     context_menu: ViewHandle<Menu<FileTreeAction>>,
@@ -712,7 +718,8 @@ impl FileTreeView {
             is_active: false,
             selected_item: None,
             list_state: UniformListState::new(),
-            scroll_state: ScrollStateHandle::default(),
+            vertical_scroll_state: ScrollStateHandle::default(),
+            horizontal_scroll_state: ScrollStateHandle::default(),
             view_handle: ctx.handle(),
             context_menu,
             context_menu_state: None,
@@ -1809,10 +1816,9 @@ impl FileTreeView {
         item_highlight_state: ItemHighlightState,
         editor_view: Option<&ViewHandle<EditorView>>,
     ) -> Box<dyn Element> {
-        // Create the folder header row
-        let mut header_row = Flex::row()
-            .with_main_axis_size(MainAxisSize::Max)
-            .with_cross_axis_alignment(CrossAxisAlignment::Center);
+        // Create the folder header row with natural width so horizontal scrolling can reveal
+        // deeply nested paths and long filenames without truncating them.
+        let mut header_row = Flex::row().with_cross_axis_alignment(CrossAxisAlignment::Center);
 
         // Add an indentation spacer based on the depth of the item in the file tree.
         if render_state.depth > 0 {
@@ -1882,30 +1888,26 @@ impl FileTreeView {
         match editor_view {
             Some(editor_view) => {
                 header_row.add_child(
-                    Shrinkable::new(
-                        1.,
+                    ConstrainedBox::new(
                         Dismiss::new(Clipped::new(ChildView::new(editor_view).finish()).finish())
                             .on_dismiss(|ctx, _app| {
                                 ctx.dispatch_typed_action(FileTreeAction::DismissEditor);
                             })
                             .finish(),
                     )
+                    .with_width(INLINE_EDITOR_WIDTH)
                     .finish(),
                 );
             }
             None => {
                 header_row.add_child(
-                    Shrinkable::new(
-                        1.,
-                        Text::new_inline(
-                            render_state.display_name,
-                            appearance.ui_font_family(),
-                            ITEM_FONT_SIZE,
-                        )
-                        .with_color(text_color)
-                        .with_style(text_style)
-                        .finish(),
+                    Text::new_inline(
+                        render_state.display_name,
+                        appearance.ui_font_family(),
+                        ITEM_FONT_SIZE,
                     )
+                    .with_color(text_color)
+                    .with_style(text_style)
                     .finish(),
                 );
             }
@@ -1915,7 +1917,7 @@ impl FileTreeView {
             .with_padding_top(ITEM_PADDING)
             .with_padding_bottom(ITEM_PADDING)
             .with_padding_left(8.)
-            .with_padding_right(8.);
+            .with_padding_right(12.);
 
         if let Some(background_color) = item_highlight_state.background_color(appearance) {
             container = container.with_background(background_color);
@@ -2686,21 +2688,27 @@ impl FileTreeView {
                     .into_iter()
             },
         )
-        .finish_scrollable();
+        .with_horizontal_scroll(true);
+        let scrollbar_appearance = ScrollableAppearance::new(ScrollbarWidth::Auto, true);
         let content_column = Flex::column()
             .with_main_axis_size(MainAxisSize::Max)
             .with_child(
-                Shrinkable::new(
+                Expanded::new(
                     1.,
-                    Scrollable::vertical(
-                        self.scroll_state.clone(),
-                        uniform_list,
-                        ScrollbarWidth::Auto,
+                    NewScrollable::horizontal_and_vertical(
+                        DualAxisConfig::Manual {
+                            horizontal: AxisConfiguration::Manual(
+                                self.horizontal_scroll_state.clone(),
+                            ),
+                            vertical: AxisConfiguration::Manual(self.vertical_scroll_state.clone()),
+                            child: NewScrollableElement::finish_scrollable(uniform_list),
+                        },
                         theme.nonactive_ui_detail().into(),
                         theme.active_ui_detail().into(),
                         warpui::elements::Fill::None,
                     )
-                    .with_overlayed_scrollbar()
+                    .with_vertical_scrollbar(scrollbar_appearance)
+                    .with_horizontal_scrollbar(scrollbar_appearance)
                     .finish(),
                 )
                 .finish(),
