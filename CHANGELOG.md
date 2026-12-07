@@ -2,6 +2,16 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.6] - 2026-12-07
+
+### Added
+- **Horizontal scrolling in left File Explorer**:
+  - Extended `UniformList` with horizontal scroll offset, shift-wheel / trackpad horizontal scrolling, horizontal scrollbar support, and intrinsic content width tracking so long filenames and deeply nested directories in the File Explorer can be scrolled horizontally without repeatedly resizing the sidebar.
+
+### Improved
+- **Full-height right drawer edge resize handle**:
+  - Rendered `Resizable` dragbars on a dedicated top layer with higher event and cursor priority over inner editor/WebView content, fixed anchor-offset preservation for wide straddling handles, and widened the right drawer's left resize handle to `12px` (`6px` straddling each side) with an accent hover indicator.
+
 ## [0.1.5] - 2026-12-03
 
 ### Added
