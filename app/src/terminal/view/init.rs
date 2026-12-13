@@ -380,6 +380,14 @@ pub fn init(app: &mut AppContext) {
             .with_custom_action(CustomAction::Copy)
             .with_context_predicate(id!("Terminal") & !id!("IMEOpen")),
         EditableBinding::new(
+            "terminal:pin_selection_or_link",
+            "Pin selection or hovered link",
+            TerminalAction::PinSelectionOrLink,
+        )
+        .with_mac_key_binding("cmd-d")
+        .with_linux_or_windows_key_binding("ctrl-alt-d")
+        .with_context_predicate(id!("Terminal") & !id!("IMEOpen")),
+        EditableBinding::new(
             "terminal:reinput_commands",
             "Reinput selected commands",
             TerminalAction::ReinputCommands,

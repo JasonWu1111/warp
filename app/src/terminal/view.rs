@@ -346,6 +346,10 @@ use crate::pane_group::{
     SplitPaneState, TerminalViewResources,
 };
 use crate::persistence::{self, FinishedCommandMetadata};
+use crate::pinned_items::{
+    PinInsertResult, PinnedItemKind, PinnedItemsBarEvent, PinnedItemsBarView, PinnedItemsModel,
+    PinnedItemsModelEvent, encode_pane_uuid,
+};
 use crate::projects::ProjectManagementModel;
 use crate::remote_server::manager::{
     RemoteServerInitPhase, RemoteServerManager, RemoteServerManagerEvent,
@@ -1389,6 +1393,8 @@ pub enum BlockVisibilityMode {
 pub enum ContextMenuAction {
     InsertSelectedText,
     CopySelectedText,
+    PinSelectedText,
+    PinItem(PinnedItemKind),
     CopyUrl {
         url_content: String,
     },
@@ -1528,6 +1534,8 @@ impl fmt::Debug for ContextMenuAction {
         match self {
             InsertSelectedText => f.write_str("InsertSelectedText"),
             CopySelectedText => f.write_str("CopySelectedText"),
+            PinSelectedText => f.write_str("PinSelectedText"),
+            PinItem(_) => f.write_str("PinItem"),
             CopyBlocks => f.write_str("CopyBlocks"),
             CopyBlockCommands => f.write_str("CopyBlockCommands"),
             CopyBlockOutputs => f.write_str("CopyBlockOutputs"),
@@ -2915,6 +2923,8 @@ pub struct TerminalView {
     /// Pill bar shown above the agent view header listing the orchestrator and
     /// child agents. Always constructed; render-time guards control whether it draws anything.
     orchestration_pill_bar: ViewHandle<OrchestrationPillBar>,
+    /// Top bar displaying text snippets and links pinned from this terminal pane.
+    pinned_items_bar: ViewHandle<PinnedItemsBarView>,
     /// `true` when this view hosts a child agent split off into its own
     /// pane/tab. Drives breadcrumb-vs-pill-bar rendering in the pane header.
     is_orchestration_split_off: bool,
@@ -4334,6 +4344,32 @@ impl TerminalView {
         });
         ctx.subscribe_to_view(&orchestration_pill_bar, |_, _, _, ctx| ctx.notify());
 
+        let pinned_items_bar = ctx.add_typed_action_view(PinnedItemsBarView::new);
+        ctx.subscribe_to_view(&pinned_items_bar, |me, _, event, ctx| match event {
+            PinnedItemsBarEvent::OpenUrl(url) => me.open_terminal_url(url, ctx),
+            PinnedItemsBarEvent::OpenFilePath { path, line, column } => {
+                #[cfg(feature = "local_fs")]
+                {
+                    let line_col = line.map(|line_num| LineAndColumnArg {
+                        line_num,
+                        column_num: *column,
+                    });
+                    me.open_file_path(PathBuf::from(path), line_col, ctx);
+                }
+                #[cfg(not(feature = "local_fs"))]
+                let _ = (path, line, column);
+            }
+        });
+        if ctx.has_singleton_model::<PinnedItemsModel>() {
+            let pinned_model_handle = PinnedItemsModel::handle(ctx);
+            ctx.subscribe_to_model(&pinned_model_handle, |me, _, event, ctx| {
+                let PinnedItemsModelEvent::Changed { pane_key } = event;
+                if me.pinned_items_bar.as_ref(ctx).pane_key() == pane_key {
+                    ctx.notify();
+                }
+            });
+        }
+
         let agent_view_back_button = ctx.add_typed_action_view(|ctx| {
             ActionButton::new("for terminal", AgentViewHeaderTheme)
                 .with_icon(icons::Icon::ArrowLeft)
@@ -4521,6 +4557,7 @@ impl TerminalView {
             agent_view_controller,
             agent_view_back_button,
             orchestration_pill_bar,
+            pinned_items_bar,
             is_orchestration_split_off: false,
             is_using_conversation_for_pane_header_title: false,
             // Wired after construction via `wire_ambient_agent_view_model`.
@@ -17729,6 +17766,18 @@ impl TerminalView {
                         url_content
                             .map(|url_content| {
                                 vec![
+                                    MenuItemFields::new("Pin link")
+                                        .with_on_select_action(TerminalAction::ContextMenu(
+                                            ContextMenuAction::PinItem(PinnedItemKind::Url {
+                                                url: url_content.clone(),
+                                                label: None,
+                                            }),
+                                        ))
+                                        .with_key_shortcut_label(keybinding_name_to_display_string(
+                                            "terminal:pin_selection_or_link",
+                                            ctx,
+                                        ))
+                                        .into_item(),
                                     MenuItemFields::new("Copy URL")
                                         .with_on_select_action(TerminalAction::ContextMenu(
                                             ContextMenuAction::CopyUrl { url_content },
@@ -17740,18 +17789,34 @@ impl TerminalView {
                     }
                     #[cfg(feature = "local_fs")]
                     GridHighlightedLink::File(file_link) => {
-                        let path = file_link.get_inner().absolute_path();
+                        let inner_link = file_link.get_inner();
+                        let path = inner_link.absolute_path();
+                        let line_col = inner_link.line_and_column_num;
                         let show_in_file_explorer_menu_item_label = if cfg!(target_os = "macos") {
                             "Show in Finder"
                         } else {
                             "Show containing folder"
                         };
                         path.map(|path| {
+                            let path_str = path.to_string_lossy().into_owned();
                             let mut items = vec![
+                                MenuItemFields::new("Pin file path")
+                                    .with_on_select_action(TerminalAction::ContextMenu(
+                                        ContextMenuAction::PinItem(PinnedItemKind::FilePath {
+                                            path: path_str.clone(),
+                                            line: line_col.map(|lc| lc.line_num),
+                                            column: line_col.and_then(|lc| lc.column_num),
+                                        }),
+                                    ))
+                                    .with_key_shortcut_label(keybinding_name_to_display_string(
+                                        "terminal:pin_selection_or_link",
+                                        ctx,
+                                    ))
+                                    .into_item(),
                                 MenuItemFields::new("Copy path")
                                     .with_on_select_action(TerminalAction::ContextMenu(
                                         ContextMenuAction::CopyUrl {
-                                            url_content: path.to_string_lossy().into(),
+                                            url_content: path_str,
                                         },
                                     ))
                                     .into_item(),
@@ -17783,11 +17848,25 @@ impl TerminalView {
                         })
                         .unwrap_or_default()
                     }
-                    GridHighlightedLink::Hyperlink { uri, .. } => {
+                    GridHighlightedLink::Hyperlink { link, uri } => {
                         // OSC 8 hyperlink right-click. "Copy link" copies the
                         // URI verbatim; "Open link" dispatches through
                         // `OpenGridLink`.
+                        let visible_label =
+                            Some(model.link_at_range(link, RespectObfuscatedSecrets::Yes));
                         vec![
+                            MenuItemFields::new("Pin link")
+                                .with_on_select_action(TerminalAction::ContextMenu(
+                                    ContextMenuAction::PinItem(PinnedItemKind::Url {
+                                        url: uri.clone(),
+                                        label: visible_label,
+                                    }),
+                                ))
+                                .with_key_shortcut_label(keybinding_name_to_display_string(
+                                    "terminal:pin_selection_or_link",
+                                    ctx,
+                                ))
+                                .into_item(),
                             MenuItemFields::new("Open link")
                                 .with_on_select_action(TerminalAction::OpenGridLink(
                                     highlighted_link.clone(),
@@ -17818,6 +17897,15 @@ impl TerminalView {
                 true,
             ) => {
                 let mut fields = vec![
+                    MenuItemFields::new("Pin selection")
+                        .with_on_select_action(TerminalAction::ContextMenu(
+                            ContextMenuAction::PinSelectedText,
+                        ))
+                        .with_key_shortcut_label(keybinding_name_to_display_string(
+                            "terminal:pin_selection_or_link",
+                            ctx,
+                        ))
+                        .into_item(),
                     MenuItemFields::new("Copy")
                         .with_on_select_action(TerminalAction::ContextMenu(
                             ContextMenuAction::CopySelectedText,
@@ -18897,7 +18985,16 @@ impl TerminalView {
         let semantic_selection = SemanticSelection::as_ref(ctx);
         let selection_string =
             model.selection_to_string(semantic_selection, self.is_inverted_blocklist(ctx), ctx);
+        let pin_shortcut = keybinding_name_to_display_string("terminal:pin_selection_or_link", ctx);
         if selection_string.is_some() {
+            menu_items.push(
+                MenuItemFields::new("Pin selection")
+                    .with_on_select_action(TerminalAction::ContextMenu(
+                        ContextMenuAction::PinSelectedText,
+                    ))
+                    .with_key_shortcut_label(pin_shortcut)
+                    .into_item(),
+            );
             menu_items.push(
                 MenuItemFields::new("Copy")
                     .with_on_select_action(TerminalAction::ContextMenu(
@@ -18920,6 +19017,104 @@ impl TerminalView {
                     .with_key_shortcut_label(Some("⌃-⇧-Space"))
                     .into_item(),
                 ]);
+            }
+        } else if let Some(highlighted_link) = self.highlighted_link.as_ref() {
+            match highlighted_link {
+                GridHighlightedLink::Url(url) => {
+                    let url_content = model.link_at_range(url, RespectObfuscatedSecrets::Yes);
+                    menu_items.push(
+                        MenuItemFields::new("Pin link")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::PinItem(PinnedItemKind::Url {
+                                    url: url_content.clone(),
+                                    label: None,
+                                }),
+                            ))
+                            .with_key_shortcut_label(pin_shortcut)
+                            .into_item(),
+                    );
+                    menu_items.push(
+                        MenuItemFields::new("Open link")
+                            .with_on_select_action(TerminalAction::OpenGridLink(
+                                highlighted_link.clone(),
+                            ))
+                            .into_item(),
+                    );
+                    menu_items.push(
+                        MenuItemFields::new("Copy URL")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::CopyUrl { url_content },
+                            ))
+                            .into_item(),
+                    );
+                }
+                #[cfg(feature = "local_fs")]
+                GridHighlightedLink::File(file_link) => {
+                    let inner_link = file_link.get_inner();
+                    if let Some(path) = inner_link.absolute_path() {
+                        let path_str = path.to_string_lossy().into_owned();
+                        let line_col = inner_link.line_and_column_num;
+                        menu_items.push(
+                            MenuItemFields::new("Pin file path")
+                                .with_on_select_action(TerminalAction::ContextMenu(
+                                    ContextMenuAction::PinItem(PinnedItemKind::FilePath {
+                                        path: path_str.clone(),
+                                        line: line_col.map(|lc| lc.line_num),
+                                        column: line_col.and_then(|lc| lc.column_num),
+                                    }),
+                                ))
+                                .with_key_shortcut_label(pin_shortcut)
+                                .into_item(),
+                        );
+                        menu_items.push(
+                            MenuItemFields::new("Open file")
+                                .with_on_select_action(TerminalAction::OpenGridLink(
+                                    highlighted_link.clone(),
+                                ))
+                                .into_item(),
+                        );
+                        menu_items.push(
+                            MenuItemFields::new("Copy path")
+                                .with_on_select_action(TerminalAction::ContextMenu(
+                                    ContextMenuAction::CopyUrl {
+                                        url_content: path_str,
+                                    },
+                                ))
+                                .into_item(),
+                        );
+                    }
+                }
+                GridHighlightedLink::Hyperlink { link, uri } => {
+                    let visible_label =
+                        Some(model.link_at_range(link, RespectObfuscatedSecrets::Yes));
+                    menu_items.push(
+                        MenuItemFields::new("Pin link")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::PinItem(PinnedItemKind::Url {
+                                    url: uri.clone(),
+                                    label: visible_label,
+                                }),
+                            ))
+                            .with_key_shortcut_label(pin_shortcut)
+                            .into_item(),
+                    );
+                    menu_items.push(
+                        MenuItemFields::new("Open link")
+                            .with_on_select_action(TerminalAction::OpenGridLink(
+                                highlighted_link.clone(),
+                            ))
+                            .into_item(),
+                    );
+                    menu_items.push(
+                        MenuItemFields::new("Copy link")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::CopyUrl {
+                                    url_content: uri.clone(),
+                                },
+                            ))
+                            .into_item(),
+                    );
+                }
             }
         }
 
@@ -22560,6 +22755,148 @@ impl TerminalView {
             }
         }
         self.close_context_menu(ctx, true);
+    }
+
+    fn context_menu_pin_selected_text(&mut self, ctx: &mut ViewContext<Self>) {
+        let selected_text = {
+            let semantic_selection = SemanticSelection::as_ref(ctx);
+            let model = self.model.lock();
+            model.selection_to_string(semantic_selection, self.is_inverted_blocklist(ctx), ctx)
+        };
+        if let Some(content) = selected_text {
+            self.pin_item_for_pane(PinnedItemKind::Text { content }, ctx);
+        }
+        self.close_context_menu(ctx, true);
+    }
+
+    fn context_menu_pin_item(&mut self, kind: PinnedItemKind, ctx: &mut ViewContext<Self>) {
+        self.pin_item_for_pane(kind, ctx);
+        self.close_context_menu(ctx, true);
+    }
+
+    fn pin_selection_or_link(&mut self, ctx: &mut ViewContext<Self>) {
+        let selected_text = {
+            let semantic_selection = SemanticSelection::as_ref(ctx);
+            let model = self.model.lock();
+            model.selection_to_string(semantic_selection, self.is_inverted_blocklist(ctx), ctx)
+        };
+        if let Some(content) = selected_text
+            && !content.trim().is_empty()
+        {
+            self.pin_item_for_pane(PinnedItemKind::Text { content }, ctx);
+            return;
+        }
+
+        let highlighted_item = self.highlighted_link.as_ref().and_then(|link| {
+            let model = self.model.lock();
+            match link {
+                GridHighlightedLink::Url(url) => Some(PinnedItemKind::Url {
+                    url: model.link_at_range(url, RespectObfuscatedSecrets::Yes),
+                    label: None,
+                }),
+                #[cfg(feature = "local_fs")]
+                GridHighlightedLink::File(file_link) => {
+                    let inner_link = file_link.get_inner();
+                    let path = inner_link.absolute_path()?;
+                    let line_col = inner_link.line_and_column_num;
+                    Some(PinnedItemKind::FilePath {
+                        path: path.to_string_lossy().into_owned(),
+                        line: line_col.map(|lc| lc.line_num),
+                        column: line_col.and_then(|lc| lc.column_num),
+                    })
+                }
+                GridHighlightedLink::Hyperlink { link, uri } => Some(PinnedItemKind::Url {
+                    url: uri.clone(),
+                    label: Some(model.link_at_range(link, RespectObfuscatedSecrets::Yes)),
+                }),
+            }
+        });
+        if let Some(kind) = highlighted_item {
+            self.pin_item_for_pane(kind, ctx);
+            return;
+        }
+
+        let rich_link_item = self.rich_content_views.iter().find_map(|rich_content| {
+            let link = rich_content
+                .ai_block_metadata()?
+                .ai_block_handle
+                .as_ref(ctx)
+                .hovered_rich_content_link()?;
+            match link {
+                RichContentLink::Url(url) => Some(PinnedItemKind::Url { url, label: None }),
+                #[cfg(feature = "local_fs")]
+                RichContentLink::FilePath {
+                    absolute_path,
+                    line_and_column_num,
+                    ..
+                } => Some(PinnedItemKind::FilePath {
+                    path: absolute_path.to_string_lossy().into_owned(),
+                    line: line_and_column_num.map(|lc| lc.line_num),
+                    column: line_and_column_num.and_then(|lc| lc.column_num),
+                }),
+            }
+        });
+        if let Some(kind) = rich_link_item {
+            self.pin_item_for_pane(kind, ctx);
+            return;
+        }
+
+        if let Some(content) = self.selected_text_from_input(ctx)
+            && !content.trim().is_empty()
+        {
+            self.pin_item_for_pane(PinnedItemKind::Text { content }, ctx);
+            return;
+        }
+
+        if ctx.has_singleton_model::<ToastStack>() {
+            let window_id = ctx.window_id();
+            ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                toast_stack.add_ephemeral_toast(
+                    DismissibleToast::new(
+                        "Select text or hover a link to pin".to_string(),
+                        ToastFlavor::Default,
+                    ),
+                    window_id,
+                    ctx,
+                );
+            });
+        }
+    }
+
+    fn pin_item_for_pane(&mut self, kind: PinnedItemKind, ctx: &mut ViewContext<Self>) {
+        if !ctx.has_singleton_model::<PinnedItemsModel>() {
+            return;
+        }
+        let pane_key = self.pinned_items_bar.as_ref(ctx).pane_key().to_string();
+        let result = PinnedItemsModel::handle(ctx)
+            .update(ctx, |model, ctx| model.pin_item(&pane_key, kind, ctx));
+        let toast_message = match result {
+            PinInsertResult::Pinned(_) => Some("Pinned to top"),
+            PinInsertResult::AlreadyPinned(_) => Some("Already pinned"),
+            PinInsertResult::Empty => None,
+        };
+        if let Some(message) = toast_message
+            && ctx.has_singleton_model::<ToastStack>()
+        {
+            let window_id = ctx.window_id();
+            ToastStack::handle(ctx).update(ctx, |toast_stack, ctx| {
+                toast_stack.add_ephemeral_toast(
+                    DismissibleToast::new(message.to_string(), ToastFlavor::Default),
+                    window_id,
+                    ctx,
+                );
+            });
+        }
+    }
+
+    /// Binds this terminal view's pinned items bar to the persistent pane UUID so pins survive
+    /// restarts alongside the restored tab/pane.
+    pub(crate) fn set_session_uuid(&mut self, uuid: &[u8], ctx: &mut ViewContext<Self>) {
+        let pane_key = encode_pane_uuid(uuid);
+        self.pinned_items_bar.update(ctx, |bar, ctx| {
+            bar.set_pane_key(pane_key, ctx);
+        });
+        ctx.notify();
     }
 
     fn selected_block_contents_as_string(
@@ -26217,6 +26554,8 @@ impl TerminalView {
         match action {
             InsertSelectedText => self.context_menu_insert_selected_text(ctx),
             CopySelectedText => self.context_menu_copy_selected_text(ctx),
+            PinSelectedText => self.context_menu_pin_selected_text(ctx),
+            PinItem(kind) => self.context_menu_pin_item(kind.clone(), ctx),
             CopyUrl { url_content } => self.context_menu_copy_url(url_content, ctx),
             CopyBlocks => self.context_menu_copy_blocks(ctx),
             CopyBlockCommands => self.context_menu_copy_block_commands(ctx),
@@ -27764,6 +28103,10 @@ impl TypedActionView for TerminalView {
                     WarpA11yRole::TextRole,
                 ))
             }
+            PinSelectionOrLink => Custom(AccessibilityContent::new_without_help(
+                "Pin selection or hovered link",
+                WarpA11yRole::TextRole,
+            )),
             ExpandBlockSelectionAbove | ExpandBlockSelectionBelow => {
                 if let Some(mut content) = self
                     .selected_blocks
@@ -28265,6 +28608,7 @@ impl TypedActionView for TerminalView {
             },
             JumpToLatestAgentMessage => self.jump_to_latest_agent_message(ctx),
             BookmarkSelectedBlock => self.bookmark_selected_block(ctx),
+            PinSelectionOrLink => self.pin_selection_or_link(ctx),
             UserInputSequence(bytes) => self.user_input_sequence(bytes, ctx),
             ControlSequence(bytes) => self.control_sequence_on_terminal(bytes, ctx),
             KeyDown(chars) => self.keydown_on_terminal(chars, ctx),
@@ -29739,6 +30083,17 @@ impl View for TerminalView {
                 .finish()
         } else {
             element
+        };
+
+        let final_element = if self.pinned_items_bar.as_ref(app).has_items(app) {
+            Flex::column()
+                .with_main_axis_size(warpui::elements::MainAxisSize::Max)
+                .with_cross_axis_alignment(CrossAxisAlignment::Stretch)
+                .with_child(ChildView::new(&self.pinned_items_bar).finish())
+                .with_child(Shrinkable::new(1., final_element).finish())
+                .finish()
+        } else {
+            final_element
         };
 
         // Wrap with conversation details panel on the right if open.
