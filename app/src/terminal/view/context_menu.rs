@@ -1,5 +1,7 @@
 use warpui::{SingletonEntity, UpdateView};
 
+use crate::pinned_items::PinnedItemKind;
+
 use super::{
     AIAgentExchangeId, AIConversationId, AgentModeRewindEntrypoint, AppContext,
     BlocklistAIHistoryModel, CONTEXT_MENU_WIDTH, ChannelState, ClipboardContent, ContextMenuAction,
@@ -7,7 +9,7 @@ use super::{
     ForkFromExchange, ForkedConversationDestination, MenuItem, MenuItemFields, RichContentLink,
     ServerConversationToken, ServerOutputId, ShareableObject, TerminalAction, TerminalModel,
     TerminalView, Tip, TipHint, Vector2F, ViewContext, fork_label_for_query,
-    mark_feature_used_and_write_to_user_defaults,
+    keybinding_name_to_display_string, mark_feature_used_and_write_to_user_defaults,
 };
 
 impl TerminalView {
@@ -19,7 +21,47 @@ impl TerminalView {
         model: &TerminalModel,
         ctx: &mut ViewContext<Self>,
     ) -> Vec<MenuItem<TerminalAction>> {
-        let mut items = vec![
+        let mut items = Vec::new();
+        if let Some(link) = &hovered_link {
+            let pin_shortcut =
+                keybinding_name_to_display_string("terminal:pin_selection_or_link", ctx);
+            match link {
+                RichContentLink::Url(url) => {
+                    items.push(
+                        MenuItemFields::new("Pin link")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::PinItem(PinnedItemKind::Url {
+                                    url: url.clone(),
+                                    label: None,
+                                }),
+                            ))
+                            .with_key_shortcut_label(pin_shortcut)
+                            .into_item(),
+                    );
+                }
+                #[cfg(feature = "local_fs")]
+                RichContentLink::FilePath {
+                    absolute_path,
+                    line_and_column_num,
+                    ..
+                } => {
+                    items.push(
+                        MenuItemFields::new("Pin file path")
+                            .with_on_select_action(TerminalAction::ContextMenu(
+                                ContextMenuAction::PinItem(PinnedItemKind::FilePath {
+                                    path: absolute_path.to_string_lossy().into_owned(),
+                                    line: line_and_column_num.map(|lc| lc.line_num),
+                                    column: line_and_column_num.and_then(|lc| lc.column_num),
+                                }),
+                            ))
+                            .with_key_shortcut_label(pin_shortcut)
+                            .into_item(),
+                    );
+                }
+            }
+        }
+
+        items.extend([
             MenuItemFields::new("Copy")
                 .with_on_select_action(TerminalAction::ContextMenu(
                     ContextMenuAction::CopyAIBlock { ai_block_view_id },
@@ -35,7 +77,7 @@ impl TerminalView {
                     ContextMenuAction::CopyAIBlockOutput { ai_block_view_id },
                 ))
                 .into_item(),
-        ];
+        ]);
 
         if let Some(link) = hovered_link {
             match link {

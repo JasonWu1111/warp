@@ -2,6 +2,23 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.7] - 2026-12-13
+
+### Added
+- **Terminal & Agent TUI pinned items bar**:
+  - Added right-click context menu Pin actions (`Pin selection`, `Pin link`, `Pin file path`) at the top of the menu across BlockList, RichContent, and AltScreen (including CLI Agent TUIs), plus a default `⌘D` (`terminal:pin_selection_or_link`) keyboard shortcut (remapping macOS Split Pane Right to `⌘R` and Split Pane Left to `⌘L`).
+  - Added a prominent per-pane pinned dock above terminal output with a `3px` accent rail, `Pinned [N]` badge, horizontally scrollable chips, hover preview cards, multi-line expand/collapse list view, one-click link open / text copy with toast feedback, per-item delete, clear all, and JSON persistence (`~/.warp-oss/pinned_items.json`) with automatic restoration across restarts.
+
+## [0.1.6] - 2026-12-07
+
+### Added
+- **Horizontal scrolling in left File Explorer**:
+  - Extended `UniformList` with horizontal scroll offset, shift-wheel / trackpad horizontal scrolling, horizontal scrollbar support, and intrinsic content width tracking so long filenames and deeply nested directories in the File Explorer can be scrolled horizontally without repeatedly resizing the sidebar.
+
+### Improved
+- **Full-height right drawer edge resize handle**:
+  - Rendered `Resizable` dragbars on a dedicated top layer with higher event and cursor priority over inner editor/WebView content, fixed anchor-offset preservation for wide straddling handles, and widened the right drawer's left resize handle to `12px` (`6px` straddling each side) with an accent hover indicator.
+
 ## [0.1.5] - 2026-12-03
 
 ### Added
