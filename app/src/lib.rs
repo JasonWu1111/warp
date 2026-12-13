@@ -57,6 +57,7 @@ mod notebooks;
 mod notification;
 mod palette;
 mod persistence;
+pub mod pinned_items;
 mod platform;
 mod prefix;
 #[cfg(target_os = "macos")]
@@ -2796,6 +2797,13 @@ pub(crate) fn initialize_app(
         ctx.add_singleton_model(mobile_remote_control::MobileRemoteControlModel::new);
         ctx.add_singleton_model(token_usage::TokenUsageModel::new);
         ctx.add_singleton_model(cli_agent_recovery::CLIAgentRecoveryModel::new);
+    }
+
+    if matches!(
+        launch_mode,
+        LaunchMode::App { .. } | LaunchMode::Test { .. }
+    ) {
+        ctx.add_singleton_model(pinned_items::PinnedItemsModel::new);
     }
 
     app_state

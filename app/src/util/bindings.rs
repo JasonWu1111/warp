@@ -264,7 +264,13 @@ pub fn trigger_to_keystroke(trigger: &Trigger) -> Option<Keystroke> {
 /// Returns the corresponding [`Keystroke`], if any, of a [`CustomTag`].
 pub fn custom_tag_to_keystroke(custom: CustomTag) -> Option<Keystroke> {
     match custom.into() {
-        CustomAction::FocusInput => Keystroke::parse(cmd_or_ctrl_shift("l")).ok(),
+        CustomAction::FocusInput => {
+            if OperatingSystem::get().is_mac() {
+                None
+            } else {
+                Keystroke::parse("ctrl-shift-l").ok()
+            }
+        }
         CustomAction::NewTab => Keystroke::parse(cmd_or_ctrl_shift("t")).ok(),
         CustomAction::Cut => Keystroke::parse("cmdorctrl-x").ok(),
         CustomAction::Copy => Keystroke::parse(cmd_or_ctrl_shift("c")).ok(),
@@ -295,7 +301,14 @@ pub fn custom_tag_to_keystroke(custom: CustomTag) -> Option<Keystroke> {
         CustomAction::IncreaseZoom => Keystroke::parse("cmdorctrl-=").ok(),
         CustomAction::DecreaseZoom => Keystroke::parse("cmdorctrl--").ok(),
         CustomAction::ResetZoom => Keystroke::parse("cmdorctrl-0").ok(),
-        CustomAction::SplitPaneRight => Keystroke::parse(cmd_or_ctrl_shift("d")).ok(),
+        CustomAction::SplitPaneRight => {
+            if OperatingSystem::get().is_mac() {
+                Keystroke::parse("cmd-r").ok()
+            } else {
+                Keystroke::parse("ctrl-shift-d").ok()
+            }
+        }
+        CustomAction::SplitPaneLeft => mac_only_keystroke("cmd-l"),
         CustomAction::SplitPaneDown => {
             if OperatingSystem::get().is_mac() {
                 Keystroke::parse("cmd-shift-D").ok()
@@ -436,7 +449,6 @@ pub fn custom_tag_to_keystroke(custom: CustomTag) -> Option<Keystroke> {
         CustomAction::NewTerminalTab
         | CustomAction::NewFile
         | CustomAction::ShowAboutWarp
-        | CustomAction::SplitPaneLeft
         | CustomAction::SelectAllBlocks
         | CustomAction::SplitPaneUp
         | CustomAction::ConfigureKeybindings

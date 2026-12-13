@@ -54,6 +54,7 @@ use crate::pane_group::child_agent::{
 };
 use crate::pane_group::{self, Direction, PaneGroup};
 use crate::persistence::{BlockCompleted, ModelEvent};
+use crate::pinned_items::{PinnedItemsModel, encode_pane_uuid};
 #[cfg(not(target_family = "wasm"))]
 use crate::server::server_api::ServerApiProvider;
 use crate::server::team_scope::RequestTeamScope;
@@ -154,6 +155,9 @@ impl TerminalPane {
         model_event_sender: Option<SyncSender<ModelEvent>>,
         ctx: &mut ViewContext<PaneGroup>,
     ) -> Self {
+        terminal_view.update(ctx, |view, ctx| {
+            view.set_session_uuid(&uuid, ctx);
+        });
         let pane_configuration = terminal_view.as_ref(ctx).pane_configuration().to_owned();
         let view = ctx.add_typed_action_view(|ctx| {
             let pane_id = PaneId::from_terminal_pane_ctx(ctx);
@@ -412,6 +416,12 @@ impl PaneContent for TerminalPane {
                         model.unregister_pane(closed_terminal_view_id);
                     },
                 );
+            }
+            if ctx.has_singleton_model::<PinnedItemsModel>() {
+                let pane_key = encode_pane_uuid(&self.uuid);
+                PinnedItemsModel::handle(ctx).update(ctx, |model, ctx| {
+                    model.remove_closed_pane(&pane_key, ctx);
+                });
             }
             self.delete_blocks(ctx);
         }

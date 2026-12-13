@@ -5680,6 +5680,66 @@ fn test_context_menu_omits_clear_for_text_right_click() {
                 !labels.contains(&"Clear Blocks"),
                 "Did not expect `Clear Blocks` in text-selection right-click menu, got {labels:?}"
             );
+            assert_eq!(
+                labels.first(),
+                Some(&"Pin selection"),
+                "Expected `Pin selection` first in text-selection right-click menu, got {labels:?}"
+            );
+        });
+    })
+}
+
+#[test]
+fn test_context_menu_pin_link_and_pane_uuid_binding() {
+    use crate::pinned_items::{PinnedItemKind, PinnedItemsModel};
+    use crate::terminal::model::grid::grid_handler::Link;
+    use crate::terminal::model::index::Point;
+    use crate::terminal::model::terminal_model::WithinModel;
+    use crate::terminal::view::link_detection::GridHighlightedLink;
+
+    App::test((), |mut app| async move {
+        initialize_app_for_terminal_view(&mut app);
+        app.add_singleton_model(|_| PinnedItemsModel::new_with_path(None));
+
+        let terminal = add_window_with_terminal(&mut app, None);
+        terminal.update(&mut app, |view, ctx| {
+            view.set_session_uuid(&[0xde, 0xad, 0xbe, 0xef], ctx);
+            assert!(!view.pinned_items_bar.as_ref(ctx).has_items(ctx));
+
+            let alt_link = GridHighlightedLink::Hyperlink {
+                link: WithinModel::AltScreen(Link {
+                    range: Point::new(0, 0)..=Point::new(0, 4),
+                    is_empty: false,
+                }),
+                uri: "https://example.com/agent-output".to_string(),
+            };
+            {
+                let mut model = view.model.lock();
+                view.highlighted_link.set(alt_link, &mut model);
+            }
+
+            let alt_items = view.rebuild_alt_screen_context_menu_items(ctx);
+            let alt_labels: Vec<&str> = alt_items
+                .iter()
+                .filter_map(|item| item.fields().map(|fields| fields.label()))
+                .collect();
+            assert_eq!(
+                alt_labels.first(),
+                Some(&"Pin link"),
+                "Expected `Pin link` first in alt-screen link menu, got {alt_labels:?}"
+            );
+
+            view.handle_action(&TerminalAction::PinSelectionOrLink, ctx);
+            assert!(view.pinned_items_bar.as_ref(ctx).has_items(ctx));
+            assert_eq!(PinnedItemsModel::as_ref(ctx).items_for("deadbeef").len(), 1);
+
+            view.context_menu_action(
+                &ContextMenuAction::PinItem(PinnedItemKind::Text {
+                    content: "pinned via context menu".to_string(),
+                }),
+                ctx,
+            );
+            assert_eq!(PinnedItemsModel::as_ref(ctx).items_for("deadbeef").len(), 2);
         });
     })
 }
