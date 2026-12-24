@@ -4,8 +4,13 @@ use warp_errors::report_error;
 use warpui_core::{AppContext, Entity, SingletonEntity};
 #[cfg(unix)]
 use {
-    crate::local_tty::server::TerminalServer, anyhow::bail, std::cmp::Reverse,
-    std::collections::HashMap, std::ffi::OsString, std::process::Child,
+    crate::local_tty::server::{TerminalServer, TerminalServerClient},
+    anyhow::bail,
+    std::cmp::Reverse,
+    std::collections::HashMap,
+    std::ffi::OsString,
+    std::process::Child,
+    std::sync::Arc,
 };
 
 #[cfg(target_os = "windows")]
@@ -256,6 +261,13 @@ impl PtySpawner {
             child: pty_spawn_info.child,
         });
         Ok((pty_spawn_info.result, direct_pty_handle))
+    }
+
+    /// Returns a client that can spawn shells from any thread, or `None` if this process has to
+    /// spawn them itself.
+    #[cfg(unix)]
+    pub fn terminal_server_client(&self) -> Option<Arc<TerminalServerClient>> {
+        self.server.as_ref().map(|server| server.client().clone())
     }
 
     #[cfg(unix)]

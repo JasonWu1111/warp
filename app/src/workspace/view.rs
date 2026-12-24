@@ -24545,6 +24545,9 @@ impl Workspace {
                 .set
                 .insert(flags::MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG);
         }
+        if *general_settings.prewarm_shell {
+            context.set.insert(flags::PREWARM_SHELL_CONTEXT_FLAG);
+        }
         if *general_settings.show_token_usage_indicator {
             context
                 .set

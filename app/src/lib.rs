@@ -3321,6 +3321,9 @@ fn launch(ctx: &mut warpui::AppContext, app_state: Option<AppState>, launch_mode
                 .iter()
                 .any(is_cloud_agent_web_home_launch_url);
             let app_state = if should_skip_restore { None } else { app_state };
+            #[cfg(all(feature = "local_tty", unix))]
+            ctx.add_singleton_model(terminal::local_tty::shell_prewarmer::ShellPrewarmer::new);
+
             // Attempt to restore windows from the persisted application state.
             let arg = OpenFromRestoredArg { app_state };
             ctx.dispatch_global_action("root_view:open_from_restored", &arg);

@@ -127,3 +127,26 @@ fn normal_shutdown_still_exits_terminal() {
     assert!(killed);
     assert!(terminal.lock().is_read_only());
 }
+
+#[test]
+fn replayed_output_reaches_the_terminal_before_messages_are_handled() {
+    let terminal = Arc::new(FairMutex::new(TerminalModel::mock(None, None)));
+    let (sender, receiver) = mio_channel::channel();
+    sender.send(Message::ShutdownForReplacement).unwrap();
+    let pty = TestPty {
+        reader: io::empty(),
+        writer: io::sink(),
+        killed: Arc::new(AtomicBool::new(false)),
+    };
+    EventLoop::new(
+        terminal.clone(),
+        ChannelEventListener::new_for_test(),
+        pty,
+        receiver,
+    )
+    .with_replayed_output(b"\x1b[?1049h".to_vec())
+    .spawn()
+    .join()
+    .unwrap();
+    assert!(terminal.lock().is_alt_screen_active());
+}

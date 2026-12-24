@@ -92,7 +92,7 @@ use crate::terminal::keys::TerminalKeybindings;
 use crate::terminal::local_shell::LocalShellState;
 use crate::terminal::local_tty::shell::ShellStarter;
 use crate::terminal::model::ansi::{
-    CommandFinishedValue, CompletionMetadata, Handler, PrecmdValue, PromptMetadata,
+    CommandFinishedValue, CompletionMetadata, Handler, InitShellValue, PrecmdValue, PromptMetadata,
 };
 use crate::terminal::model::block::{BlockId, SerializedBlock};
 use crate::terminal::model::blocks::{BlockListPoint, insert_block};
@@ -230,6 +230,114 @@ fn finish_bootstrap_precmd(terminal: &ViewHandle<TerminalView>, app: &mut App) {
         terminal.model_event_dispatcher().update(ctx, |_, ctx| {
             ctx.emit(ModelEvent::BootstrapPrecmdDone);
         });
+    });
+}
+
+fn restart_shell(terminal: &ViewHandle<TerminalView>, app: &mut App) -> SessionId {
+    terminal.update(app, |terminal, _| {
+        let mut model = terminal.model.lock();
+        let session_id = model.block_list().active_block().session_id().unwrap();
+        model.init_shell(InitShellValue {
+            session_id,
+            shell: "zsh".to_owned(),
+            ..Default::default()
+        });
+        assert!(!model.block_list().is_bootstrapped());
+        session_id
+    })
+}
+
+fn finish_starting_shell(
+    session_id: SessionId,
+    terminal: &ViewHandle<TerminalView>,
+    app: &mut App,
+) {
+    terminal.update(app, |terminal, _| {
+        let mut model = terminal.model.lock();
+        model.block_list_mut().set_bootstrapped();
+        model
+            .block_list_mut()
+            .active_block_for_test()
+            .set_session_id(session_id);
+    });
+    finish_bootstrap_precmd(terminal, app);
+    terminal.read(app, |terminal, _| {
+        let model = terminal.model.lock();
+        assert!(model.block_list().is_bootstrapping_precmd_done());
+    });
+}
+
+#[test]
+fn command_submitted_while_the_shell_starts_runs_once_it_is_ready() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        let events = subscribe_to_execute_command_events(&mut app, &terminal);
+        let input = terminal.read(&app, |terminal, _| terminal.input().clone());
+        let session_id = restart_shell(&terminal, &mut app);
+
+        input.update(&mut app, |input, ctx| {
+            input.user_insert("echo early", ctx);
+            input.input_enter(ctx);
+        });
+        assert!(events.borrow().is_empty());
+        input.read(&app, |input, ctx| {
+            assert_eq!(input.queued_submission.as_deref(), Some("echo early"));
+            assert_eq!(input.buffer_text(ctx), "echo early");
+        });
+
+        finish_starting_shell(session_id, &terminal, &mut app);
+        terminal.update(&mut app, |terminal, ctx| {
+            terminal.execute_pending_command((), ctx);
+        });
+
+        let commands: Vec<_> = events
+            .borrow()
+            .iter()
+            .map(|(command, _)| command.clone())
+            .collect();
+        assert_eq!(commands, ["echo early"]);
+        assert!(input.read(&app, |input, _| input.queued_submission.is_none()));
+    });
+}
+
+#[test]
+fn editing_a_queued_submission_withdraws_it() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        let events = subscribe_to_execute_command_events(&mut app, &terminal);
+        let input = terminal.read(&app, |terminal, _| terminal.input().clone());
+        let session_id = restart_shell(&terminal, &mut app);
+
+        input.update(&mut app, |input, ctx| {
+            input.user_insert("echo early", ctx);
+            input.input_enter(ctx);
+        });
+        input.update(&mut app, |input, ctx| {
+            input.user_insert(" unconfirmed", ctx)
+        });
+        finish_starting_shell(session_id, &terminal, &mut app);
+
+        assert!(events.borrow().is_empty());
+        input.read(&app, |input, ctx| {
+            assert!(input.queued_submission.is_none());
+            assert_eq!(input.buffer_text(ctx), "echo early unconfirmed");
+        });
+    });
+}
+
+#[test]
+fn empty_submission_is_not_queued_while_the_shell_starts() {
+    App::test((), |mut app| async move {
+        initialize_app(&mut app);
+        let terminal = add_window_with_bootstrapped_terminal(&mut app, None, None).await;
+        let input = terminal.read(&app, |terminal, _| terminal.input().clone());
+        restart_shell(&terminal, &mut app);
+
+        input.update(&mut app, |input, ctx| input.input_enter(ctx));
+
+        assert!(input.read(&app, |input, _| input.queued_submission.is_none()));
     });
 }
 

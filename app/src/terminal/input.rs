@@ -1729,6 +1729,8 @@ pub struct Input {
     debounce_input_background_tx: Sender<InputBackgroundJobOptions>,
     debounce_ai_query_prediction_tx: Sender<()>,
     pending_command: Option<PendingCommand>,
+    /// The editor contents that the user submitted before the shell was ready to run them.
+    queued_submission: Option<String>,
     last_word_insertion: LastWordInsertion,
 
     ai_controller: ModelHandle<BlocklistAIController>,
@@ -4152,6 +4154,7 @@ impl Input {
             debounce_input_background_tx,
             debounce_ai_query_prediction_tx,
             pending_command: None,
+            queued_submission: None,
             last_word_insertion,
             decorations_future_handle: None,
             autosuggestions_abort_handle: None,
@@ -7696,8 +7699,53 @@ impl Input {
         }
     }
 
+    /// Queues the submitted editor contents if the shell is still starting. Returns whether the
+    /// submission was queued.
+    fn queue_submission_until_shell_is_ready(
+        &mut self,
+        command: &str,
+        ctx: &mut ViewContext<Self>,
+    ) -> bool {
+        let is_shell_starting = match self.can_execute_command(ctx) {
+            CanExecuteCommand::No(
+                DenyExecutionReason::NotBootstrapped | DenyExecutionReason::HistoryNotAppendable,
+            ) => {
+                let model = self.model.lock();
+                !model.block_list().is_bootstrapping_precmd_done()
+                    && !model.shared_session_status().is_viewer()
+            }
+            CanExecuteCommand::No(DenyExecutionReason::ExistingActiveCommand)
+            | CanExecuteCommand::Yes => false,
+        };
+        if !is_shell_starting || self.pending_command.is_some() || command.trim().is_empty() {
+            return false;
+        }
+        self.set_queued_submission(Some(self.editor.as_ref(ctx).buffer_text(ctx)), ctx);
+        true
+    }
+
+    fn set_queued_submission(&mut self, submission: Option<String>, ctx: &mut ViewContext<Self>) {
+        self.prompt_render_helper
+            .set_is_command_queued(submission.is_some());
+        self.queued_submission = submission;
+        ctx.notify();
+    }
+
+    /// Withdraws a queued submission whose text the user has changed since, because they have not
+    /// confirmed the new text.
+    fn withdraw_edited_submission(&mut self, ctx: &mut ViewContext<Self>) {
+        if self
+            .queued_submission
+            .as_ref()
+            .is_some_and(|submission| *submission != self.editor.as_ref(ctx).buffer_text(ctx))
+        {
+            self.set_queued_submission(None, ctx);
+        }
+    }
+
     pub fn execute_pending_command(&mut self, ctx: &mut ViewContext<Self>) {
-        if self.pending_command.is_none() {
+        self.withdraw_edited_submission(ctx);
+        if self.pending_command.is_none() && self.queued_submission.is_none() {
             return;
         }
 
@@ -7723,13 +7771,13 @@ impl Input {
                 });
                 command
             }
-            Some(PendingCommand::InputBuffer) => self.get_command(ctx),
-            None => return,
+            Some(PendingCommand::InputBuffer) | None => self.get_command(ctx),
         };
         if !self.try_execute_command(&command, ctx) {
             return;
         }
         self.pending_command = None;
+        self.set_queued_submission(None, ctx);
 
         self.editor.update(ctx, |editor, ctx| {
             editor.set_interaction_state(InteractionState::Editable, ctx);
@@ -10676,6 +10724,8 @@ impl Input {
     }
 
     fn handle_editor_event(&mut self, event: &EditorEvent, ctx: &mut ViewContext<Self>) {
+        self.withdraw_edited_submission(ctx);
+
         // We want to clear the token description hover on any editor action
         self.hide_x_ray(ctx);
 
@@ -14293,7 +14343,9 @@ impl Input {
             }
 
             let command = self.get_command(ctx);
-            if !self.try_execute_command(&command, ctx) {
+            if self.queue_submission_until_shell_is_ready(&command, ctx)
+                || !self.try_execute_command(&command, ctx)
+            {
                 return;
             }
             self.emit_input_buffer_submitted_telemetry(ctx);

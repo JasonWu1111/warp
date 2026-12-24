@@ -1827,4 +1827,28 @@ esac
     warp_send_json_message "$escaped_json"
   }
   warp_bootstrapped
+
+  # Waits for a session to attach to a shell that was started ahead of time. The session sends its
+  # working directory, one NAME=value line per environment variable, and an empty line.
+  warp_wait_for_session () {
+    setopt localoptions noautopushd
+    local working_dir="" assignment=""
+    # The marker is the prompt of `read`, so that it appears only once echo is off.
+    IFS= read -rs "working_dir?"$'\e]9281;prewarmed\a' || exit
+    while IFS= read -rs assignment && [[ -n "$assignment" ]]; do
+      export -- "$assignment"
+    done
+    if [[ -n "$working_dir" ]]; then
+      builtin cd -- "$working_dir" >/dev/null 2>&1 || :
+    fi
+    # Pick up history that other sessions saved while this shell was waiting.
+    if [[ -n "${HISTFILE:-}" ]]; then
+      builtin fc -RI >/dev/null 2>&1 || :
+    fi
+  }
+  if [[ -n "${WARP_PREWARMED_SHELL:-}" ]]; then
+    unset WARP_PREWARMED_SHELL
+    warp_wait_for_session
+  fi
+  unfunction warp_wait_for_session
 fi

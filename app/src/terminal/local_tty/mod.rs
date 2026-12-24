@@ -1,4 +1,6 @@
 pub mod docker_sandbox;
+#[cfg(unix)]
+pub mod shell_prewarmer;
 pub mod terminal_manager;
 mod terminal_view_adaptor;
 

@@ -84,7 +84,8 @@ use crate::terminal::alt_screen_reporting::{
 };
 use crate::terminal::general_settings::{
     GeneralSettings, LinkTooltip, LoginItem, MirrorAgentBrowserInDrawer, OpenLinksInDrawer,
-    QuitOnLastWindowClosed, RestoreSession, ShowTokenUsageIndicator, ShowWarningBeforeQuitting,
+    PrewarmShell, QuitOnLastWindowClosed, RestoreSession, ShowTokenUsageIndicator,
+    ShowWarningBeforeQuitting,
 };
 use crate::terminal::input::OPEN_COMPLETIONS_KEYBINDING_NAME;
 use crate::terminal::keys_settings::{
@@ -361,6 +362,17 @@ pub fn init_actions_from_parent_view<T: Action + Clone>(
             flags::MIRROR_AGENT_BROWSER_IN_DRAWER_CONTEXT_FLAG,
         )
         .with_enabled(|| cfg!(target_os = "macos")),
+    );
+    toggle_binding_pairs.push(
+        ToggleSettingActionPair::new(
+            "prewarmed shell for new tabs",
+            builder(SettingsAction::FeaturesPageToggle(
+                FeaturesPageAction::TogglePrewarmShell,
+            )),
+            context,
+            flags::PREWARM_SHELL_CONTEXT_FLAG,
+        )
+        .with_enabled(|| cfg!(any(target_os = "macos", target_os = "linux"))),
     );
     toggle_binding_pairs.push(
         ToggleSettingActionPair::new(
@@ -793,6 +805,7 @@ pub enum FeaturesPageAction {
     ToggleLinkTooltip,
     ToggleOpenLinksInDrawer,
     ToggleMirrorAgentBrowserInDrawer,
+    TogglePrewarmShell,
     ToggleShowTokenUsageIndicator,
     ToggleCompletionsOpenWhileTyping,
     ToggleWarpCompletions,
@@ -1005,6 +1018,10 @@ impl FeaturesPageAction {
             Self::ToggleMirrorAgentBrowserInDrawer => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleMirrorAgentBrowserInDrawer".to_string(),
                 value: to_string(*GeneralSettings::as_ref(ctx).mirror_agent_browser_in_drawer),
+            },
+            Self::TogglePrewarmShell => TelemetryEvent::FeaturesPageAction {
+                action: "TogglePrewarmShell".to_string(),
+                value: to_string(*GeneralSettings::as_ref(ctx).prewarm_shell),
             },
             Self::ToggleShowTokenUsageIndicator => TelemetryEvent::FeaturesPageAction {
                 action: "ToggleShowTokenUsageIndicator".to_string(),
@@ -2001,6 +2018,11 @@ impl TypedActionView for FeaturesPageView {
                     report_if_error!(settings.open_links_in_drawer.toggle_and_save_value(ctx));
                 });
             }
+            TogglePrewarmShell => {
+                GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
+                    report_if_error!(settings.prewarm_shell.toggle_and_save_value(ctx));
+                });
+            }
             ToggleMirrorAgentBrowserInDrawer => {
                 GeneralSettings::handle(ctx).update(ctx, |settings, ctx| {
                     report_if_error!(
@@ -2881,6 +2903,12 @@ impl FeaturesPageView {
             .is_supported_on_current_platform()
         {
             general_widgets.push(Box::new(MirrorAgentBrowserInDrawerWidget::default()));
+        }
+        if general_settings
+            .prewarm_shell
+            .is_supported_on_current_platform()
+        {
+            general_widgets.push(Box::new(PrewarmShellWidget::default()));
         }
         if !cfg!(target_family = "wasm")
             && general_settings
@@ -5019,6 +5047,57 @@ impl SettingsWidget for MirrorAgentBrowserInDrawerWidget {
                 .finish(),
             Some(
                 "When a CLI agent drives Chrome, open a live view of the tab it is operating in the drawer. Requires the Chrome mirror service to be running"
+                    .into(),
+            ),
+        )
+    }
+}
+
+#[derive(Default)]
+struct PrewarmShellWidget {
+    switch_state: SwitchStateHandle,
+}
+
+impl SettingsWidget for PrewarmShellWidget {
+    type View = FeaturesPageView;
+
+    fn search_terms(&self) -> &str {
+        "prewarm shell zsh new tab startup speed fast background"
+    }
+
+    fn render(
+        &self,
+        view: &Self::View,
+        appearance: &Appearance,
+        app: &AppContext,
+    ) -> Box<dyn Element> {
+        let ui_builder = appearance.ui_builder();
+        render_body_item::<FeaturesPageAction>(
+            "Prewarm a shell for new tabs".into(),
+            None,
+            LocalOnlyIconState::for_setting(
+                PrewarmShell::storage_key(),
+                PrewarmShell::sync_to_cloud(),
+                &mut view
+                    .button_mouse_states
+                    .local_only_icon_tooltip_states
+                    .borrow_mut(),
+                app,
+            ),
+            ToggleState::Enabled,
+            appearance,
+            ui_builder
+                .switch(self.switch_state.clone())
+                .check(*GeneralSettings::as_ref(app).prewarm_shell)
+                .build()
+                .on_click(move |ctx, _, _| {
+                    ctx.dispatch_typed_action(
+                        FeaturesPageAction::TogglePrewarmShell,
+                    );
+                })
+                .finish(),
+            Some(
+                "Keep one zsh ready in the background, with its startup files already loaded, so that new tabs open faster. Startup files run in your home directory before the tab switches to its own directory"
                     .into(),
             ),
         )

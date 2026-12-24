@@ -1,8 +1,12 @@
 //! Integration tests for bootstrapping logic.
 
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt as _;
+use std::rc::Rc;
+use std::time::Duration;
 
 use settings::Setting as _;
 use version_compare::Cmp;
@@ -24,15 +28,79 @@ use warp::integration_testing::terminal::{
 use warp::integration_testing::view_getters::{
     single_input_view_for_tab, single_terminal_view_for_tab,
 };
+use warp::terminal::general_settings::PrewarmShell;
+use warp::terminal::local_tty::shell_prewarmer::ShellPrewarmer;
 use warp::terminal::session_settings::HonorPS1;
 use warp::terminal::shell::{self, ShellType};
 use warp::workspace::Workspace;
 use warpui_core::clipboard::ClipboardContent;
 use warpui_core::integration::{AssertionCallback, TestStep};
-use warpui_core::{ViewHandle, async_assert, async_assert_eq};
+use warpui_core::{SingletonEntity as _, ViewHandle, async_assert, async_assert_eq};
 
 use super::{Builder, new_builder};
 use crate::util::{ShellRcType, write_all_rc_files_for_test, write_rc_files_for_test};
+
+/// Ensures that a new tab continues with the shell that was started ahead of time, in the directory
+/// and with the environment that the tab would otherwise start with.
+#[cfg(unix)]
+pub fn test_new_tab_attaches_to_prewarmed_shell() -> Builder {
+    let spare_session_id = Rc::new(Cell::new(None));
+    let expected_session_id = spare_session_id.clone();
+
+    new_builder()
+        .set_should_run_test(|| {
+            let (starter, _) = current_shell_starter_and_version();
+            matches!(starter.shell_type(), ShellType::Zsh)
+        })
+        .with_user_defaults(HashMap::from([(
+            PrewarmShell::storage_key().to_owned(),
+            true.to_string(),
+        )]))
+        .with_setup(|utils| {
+            let dir = utils.test_dir();
+            fs::create_dir(dir.join("my project")).expect("should create directory");
+            write_rc_files_for_test(dir, "FROM_STARTUP_FILE=loaded", [ShellRcType::Zsh]);
+        })
+        .with_step(wait_until_bootstrapped_single_pane_for_tab(0))
+        .with_step(execute_command_for_single_terminal_in_tab(
+            0,
+            "cd ~/'my project'".to_owned(),
+            ExpectedExitStatus::Success,
+            (),
+        ))
+        .with_step(
+            TestStep::new("Wait for the spare shell")
+                .set_timeout(Duration::from_secs(30))
+                .add_named_assertion("spare shell is ready", move |app, _| {
+                    let session_id = ShellPrewarmer::handle(app)
+                        .read(app, |prewarmer, _| prewarmer.ready_session_id());
+                    spare_session_id.set(session_id);
+                    async_assert!(session_id.is_some(), "spare shell is still starting")
+                }),
+        )
+        .with_step(
+            new_step_with_default_assertions("Open a new tab")
+                .with_keystrokes(&[cmd_or_ctrl_shift("t")]),
+        )
+        .with_step(wait_until_bootstrapped_single_pane_for_tab(1))
+        .with_step(
+            new_step_with_default_assertions("New tab uses the spare shell").add_named_assertion(
+                "session IDs match",
+                move |app, window_id| {
+                    let terminal = single_terminal_view_for_tab(app, window_id, 1);
+                    let session_id = terminal.read(app, |view, _| view.active_block_session_id());
+                    async_assert_eq!(session_id, expected_session_id.get())
+                },
+            ),
+        )
+        .with_step(execute_command_for_single_terminal_in_tab(
+            1,
+            r#"print -r -- "${PWD:t}|$FROM_STARTUP_FILE|${+WARP_FOCUS_URL}|${+WARP_PREWARMED_SHELL}""#
+                .to_owned(),
+            ExpectedExitStatus::Success,
+            "my project|loaded|1|0",
+        ))
+}
 
 /// Ensures that config files are only sourced once when bootstrapping a new session.
 pub fn test_rc_files_only_sourced_once_during_bootstrapping() -> Builder {

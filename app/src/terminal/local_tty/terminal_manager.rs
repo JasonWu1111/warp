@@ -27,6 +27,8 @@ use warpui::{AppContext, Entity, ModelContext, ModelHandle, SingletonEntity, Vie
 
 use super::event_loop::EventLoop;
 use super::shell::{ShellStarter, ShellStarterSource};
+#[cfg(unix)]
+use super::shell_prewarmer::ShellPrewarmer;
 use super::spawner::{PtySpawnHooks, PtySpawnMode};
 #[cfg(unix)]
 use super::terminal_attributes::TerminalAttributesPoller;
@@ -236,6 +238,26 @@ impl ShellRecoveryResources {
         );
         env
     }
+}
+
+/// A shell that finished starting up before the session that continues with it was created.
+pub(super) struct AttachedShell {
+    pub starter: ShellStarter,
+    pub pty: Pty,
+    /// What the shell printed so far, for the terminal model to replay.
+    pub startup_output: Vec<u8>,
+    /// Must be the first input written to the PTY.
+    pub attach_message: Vec<u8>,
+}
+
+#[cfg_attr(not(unix), allow(unused_variables))]
+fn attach_to_prewarmed_shell(options: &PtyOptions, ctx: &mut AppContext) -> Option<AttachedShell> {
+    #[cfg(unix)]
+    if ctx.has_singleton_model::<ShellPrewarmer>() {
+        return ShellPrewarmer::handle(ctx)
+            .update(ctx, |prewarmer, ctx| prewarmer.attach(options, ctx));
+    }
+    None
 }
 
 /// A shell replacement that has not finished bootstrapping.
@@ -894,11 +916,15 @@ impl<S> TerminalManager<S> {
             .enqueue_init_script(&replacement_starter, replacement_session_id)
             .context("failed to initialize replacement shell")
             .and_then(|_| {
-                Self::create_pty(
+                let options = Self::pty_options(
                     Some(working_directory),
                     replacement_starter,
                     env_vars,
-                    model.clone(),
+                    &model,
+                    ctx,
+                );
+                Self::spawn_pty(
+                    options,
                     #[cfg(windows)]
                     self.event_loop_tx.clone(),
                     ctx,
@@ -925,6 +951,7 @@ impl<S> TerminalManager<S> {
         });
         self.event_loop_handle = Some(Self::start_pty_event_loop(
             pty,
+            Vec::new(),
             event_loop_rx,
             model.clone(),
             resources.channel_event_proxy,
@@ -974,6 +1001,25 @@ impl<S> TerminalManager<S> {
         );
     }
 
+    #[cfg(unix)]
+    fn prewarm_shell_for_next_session(&self, session_id: SessionId, ctx: &mut AppContext) {
+        let Some(starter) = self
+            .recovery_resources
+            .as_ref()
+            .map(|resources| &resources.starter)
+            .filter(|starter| starter.session_id() == session_id)
+        else {
+            return;
+        };
+        if !ctx.has_singleton_model::<ShellPrewarmer>() {
+            return;
+        }
+        let options = Self::pty_options(None, starter.clone(), HashMap::new(), &self.model, ctx);
+        ShellPrewarmer::handle(ctx).update(ctx, |prewarmer, ctx| {
+            prewarmer.prepare_for_next_session(options, ctx);
+        });
+    }
+
     pub(super) fn on_session_bootstrapped(
         &mut self,
         session_id: SessionId,
@@ -982,6 +1028,9 @@ impl<S> TerminalManager<S> {
         S: TerminalSurface,
         <S as Entity>::Event: PtyIntentEvent,
     {
+        #[cfg(unix)]
+        self.prewarm_shell_for_next_session(session_id, ctx);
+
         let Some(pending) = self
             .pending_shell_recovery
             .take_if(|pending| pending.replacement_session_id == session_id)
@@ -1055,6 +1104,19 @@ fn on_shell_determined<S: TerminalSurface>(
         startup_directory
     };
 
+    let options = TerminalManager::<S>::pty_options(
+        startup_directory,
+        shell_starter,
+        env_vars,
+        &manager.model(),
+        ctx,
+    );
+    let attached_shell = attach_to_prewarmed_shell(&options, ctx);
+    let shell_starter = attached_shell
+        .as_ref()
+        .map_or(&options.shell_starter, |shell| &shell.starter)
+        .clone();
+
     // Show a "shell unsupported" banner, if applicable.
     if is_fallback_shell
         && user_default_shell_unsupported_banner_model_handle.as_ref(ctx)
@@ -1098,7 +1160,7 @@ fn on_shell_determined<S: TerminalSurface>(
     } = shell_startup_resources;
     manager.recovery_resources = Some(ShellRecoveryResources {
         starter: shell_starter.clone(),
-        original_env: env_vars.clone(),
+        original_env: options.env_vars.clone(),
         channel_event_proxy: channel_event_proxy.clone(),
         #[cfg(unix)]
         model_events: model_events.clone(),
@@ -1106,21 +1168,37 @@ fn on_shell_determined<S: TerminalSurface>(
     let model = manager.model();
     #[cfg(windows)]
     let event_loop_tx = manager.event_loop_tx.clone();
-    let pty = match manager
-        .enqueue_init_script(&shell_starter, generated_session_id)
-        .context("Failed to write shell init script to the pty")
-        .and_then(|_| {
-            TerminalManager::<S>::create_pty(
-                startup_directory,
-                shell_starter,
-                env_vars,
-                model.clone(),
-                #[cfg(windows)]
-                event_loop_tx,
-                ctx,
-            )
-        }) {
-        Ok(pty) => pty,
+    let spawn_result = match attached_shell {
+        Some(AttachedShell {
+            starter: _,
+            pty,
+            startup_output,
+            attach_message,
+        }) => {
+            manager.pty_controller.update(ctx, |pty_controller, _| {
+                pty_controller.set_prewarmed_session_id(generated_session_id);
+            });
+            manager
+                .event_loop_tx
+                .send(Message::Input(attach_message.into()))
+                .context("Failed to attach to the prewarmed shell")
+                .map(|_| (pty, startup_output))
+        }
+        None => manager
+            .enqueue_init_script(&shell_starter, generated_session_id)
+            .context("Failed to write shell init script to the pty")
+            .and_then(|_| {
+                TerminalManager::<S>::spawn_pty(
+                    options,
+                    #[cfg(windows)]
+                    event_loop_tx,
+                    ctx,
+                )
+            })
+            .map(|pty| (pty, Vec::new())),
+    };
+    let (pty, startup_output) = match spawn_result {
+        Ok(result) => result,
         Err(err) => {
             report_error!(&err);
             manager.view.update(ctx, |surface, ctx| {
@@ -1144,6 +1222,7 @@ fn on_shell_determined<S: TerminalSurface>(
     // Create the channel above and pass the receving side to the event loop.
     let event_loop_handle = TerminalManager::<S>::start_pty_event_loop(
         pty,
+        startup_output,
         event_loop_rx,
         model.clone(),
         channel_event_proxy,
@@ -1216,19 +1295,17 @@ impl<S> TerminalManager<S> {
         }
     }
 
-    fn create_pty(
+    fn pty_options(
         startup_directory: Option<PathBuf>,
         shell_starter: ShellStarter,
         env_vars: HashMap<OsString, OsString>,
-        model: Arc<FairMutex<TerminalModel>>,
-        #[cfg(windows)] event_loop_tx: mio_channel::Sender<Message>,
-        ctx: &mut AppContext,
-    ) -> anyhow::Result<Pty> {
+        model: &FairMutex<TerminalModel>,
+        ctx: &AppContext,
+    ) -> PtyOptions {
         let is_shell_debug_mode_enabled = *DebugSettings::as_ref(ctx)
             .is_shell_debug_mode_enabled
             .value();
         let is_honor_ps1_enabled = *SessionSettings::as_ref(ctx).honor_ps1;
-        let is_crash_reporting_enabled = PrivacySettings::as_ref(ctx).is_crash_reporting_enabled;
 
         // Determine whether the Node.js Version chip is enabled anywhere it could be
         // shown (the Warp prompt, the agent footer, or the CLI agent footer). When it
@@ -1267,7 +1344,7 @@ impl<S> TerminalManager<S> {
                 .value();
 
         let size: SizeInfo = model.lock().block_list().size().to_owned();
-        let options = PtyOptions {
+        PtyOptions {
             size,
             window_id: None,
             shell_starter,
@@ -1279,10 +1356,16 @@ impl<S> TerminalManager<S> {
             honor_ps1: is_honor_ps1_enabled,
             node_version_chip_enabled,
             close_fds: true,
-        };
+        }
+    }
 
+    fn spawn_pty(
+        options: PtyOptions,
+        #[cfg(windows)] event_loop_tx: mio_channel::Sender<Message>,
+        ctx: &mut AppContext,
+    ) -> anyhow::Result<Pty> {
         let hooks = AppPtySpawnHooks {
-            is_crash_reporting_enabled,
+            is_crash_reporting_enabled: PrivacySettings::as_ref(ctx).is_crash_reporting_enabled,
         };
         Pty::new(
             options,
@@ -1296,12 +1379,14 @@ impl<S> TerminalManager<S> {
     /// Start's the PTY event loop, returning a sender for the event loop and the event loop's join handle.
     fn start_pty_event_loop(
         pty: Pty,
+        startup_output: Vec<u8>,
         rx: mio_channel::Receiver<Message>,
         model: Arc<FairMutex<TerminalModel>>,
         channel_event_proxy: ChannelEventListener,
     ) -> JoinHandle<mio_channel::Receiver<Message>> {
         // Create the event loop and get a handle to the injector.
-        let event_loop = EventLoop::new(model, channel_event_proxy, pty, rx);
+        let event_loop = EventLoop::new(model, channel_event_proxy, pty, rx)
+            .with_replayed_output(startup_output);
 
         // Spawn the event loop on a separate thread to interact with the PTY and write the data back
         // to the terminal.

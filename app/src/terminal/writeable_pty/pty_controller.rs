@@ -6,6 +6,7 @@ use async_channel::{Receiver, Sender};
 use parking_lot::FairMutex;
 use thiserror::Error;
 use warp_completer::meta::Span;
+use warp_core::SessionId;
 #[cfg(feature = "local_fs")]
 use warp_errors::report_error;
 use warp_util::path::ShellFamily;
@@ -86,6 +87,8 @@ pub struct PtyController<T: EventLoopSender> {
     /// complete, it will be dropped to clean up the temporary file.
     #[cfg(not(target_family = "wasm"))]
     bootstrap_file: Option<TempBootstrapFile>,
+    /// The session whose shell ran the bootstrap script before this controller was attached.
+    prewarmed_session_id: Option<SessionId>,
     in_flight_native_completions_results_tx:
         Option<async_channel::Sender<(Vec<ShellCompletion>, Option<Span>)>>,
 }
@@ -185,6 +188,7 @@ impl<T: EventLoopSender> PtyController<T> {
             is_bracketed_paste_enabled: false,
             #[cfg(not(target_family = "wasm"))]
             bootstrap_file: None,
+            prewarmed_session_id: None,
             in_flight_native_completions_results_tx: None,
         }
     }
@@ -321,12 +325,21 @@ impl<T: EventLoopSender> PtyController<T> {
         }
     }
 
+    /// Marks the session's shell as having already run the bootstrap script.
+    #[cfg(unix)]
+    pub(in crate::terminal) fn set_prewarmed_session_id(&mut self, session_id: SessionId) {
+        self.prewarmed_session_id = Some(session_id);
+    }
+
     /// Writes a set of bytes to the PTY to begin bootstrapping a shell.
     pub(super) fn initialize_shell(
         &mut self,
         pending_session_info: &SessionInfo,
         ctx: &mut ModelContext<Self>,
     ) {
+        if self.prewarmed_session_id == Some(pending_session_info.session_id) {
+            return;
+        }
         let shell_type = pending_session_info.shell.shell_type();
 
         #[cfg(feature = "local_fs")]
