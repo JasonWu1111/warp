@@ -378,7 +378,7 @@ pub struct FileTreeState {
 impl FileTreeState {
     /// Creates a new FileTreeState.
     pub fn new(
-        entry: Entry,
+        entry: impl Into<FileTreeEntry>,
         gitignores: Vec<Arc<Gitignore>>,
         repository: Option<ModelHandle<Repository>>,
     ) -> Self {
