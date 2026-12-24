@@ -881,6 +881,11 @@ void warp_webview_load_html(void *hostPtr, uint64_t webviewId, const char *htmlU
         (baseURL && [baseURL.scheme.lowercaseString isEqualToString:kWarpLocalScheme])
             ? baseURL.path
             : nil;
+    // These pages paint their own themed background, so show the panel behind the web view, not
+    // WebKit's white, until the page appears.
+    if ([item.webView respondsToSelector:NSSelectorFromString(@"_setDrawsBackground:")]) {
+        [item.webView setValue:@NO forKey:@"drawsBackground"];
+    }
     [item.webView loadHTMLString:htmlString baseURL:baseURL];
 }
 

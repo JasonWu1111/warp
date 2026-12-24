@@ -2524,6 +2524,10 @@ impl LocalRepoMetadataModel {
                 // but still browsable and searchable as far as it goes.
                 let indexed_with_limit = file_limit == 0;
 
+                // Converting the tree of a large repository takes long enough to stall the UI, so
+                // it has to finish before the result reaches the main thread.
+                let build_result = build_result.map(FileTreeEntry::from);
+
                 (
                     build_result,
                     files,
@@ -2545,7 +2549,7 @@ impl LocalRepoMetadataModel {
                       repository_handle,
                       indexed_with_limit,
                       standing_results,
-                  ): (Result<Entry, _>, Vec<crate::entry::FileMetadata>, _, String, StandardizedPath, ModelHandle<Repository>, bool, StandingQueryResults),
+                  ): (Result<FileTreeEntry, _>, Vec<crate::entry::FileMetadata>, _, String, StandardizedPath, ModelHandle<Repository>, bool, StandingQueryResults),
                   ctx| {
                 if model
                     .finish_build_task(
