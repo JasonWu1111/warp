@@ -3,10 +3,72 @@ use std::path::{Path, PathBuf};
 
 use dunce::canonicalize;
 use pathfinder_color::ColorU;
+use warpui::AssetProvider as _;
 
+use crate::ASSETS;
 use crate::appearance::Appearance;
 
 const WARPX_LOCAL_SCHEME_PREFIX: &str = "warpx-local://local";
+const MERMAID_LIBRARY_PATH: &str = "bundled/js/mermaid-11.17.2.min.js";
+const MERMAID_BLOCK_OPENING_TAG: &str = "<div class=\"code-block mermaid-block\">";
+
+/// Replaces the source of each Mermaid block with its diagram. A block that cannot be rendered
+/// keeps showing its source.
+const RENDER_MERMAID_BLOCKS_JS: &str = r#"
+(async () => {
+  const isLight = (color) => {
+    const [red, green, blue] = (color.match(/[\d.]+/g) ?? []).map(Number);
+    return blue === undefined ? undefined : 0.299 * red + 0.587 * green + 0.114 * blue > 140;
+  };
+  // Diagrams can set a node's fill without a text color, which leaves the theme's text color
+  // unreadable when the fill was chosen for the opposite color scheme.
+  const ensureReadableLabels = (diagram) => {
+    for (const node of diagram.querySelectorAll('.node')) {
+      const shape = node.querySelector('rect, polygon, circle, ellipse, path');
+      const isLightFill = shape ? isLight(getComputedStyle(shape).fill) : undefined;
+      if (isLightFill === undefined) continue;
+      for (const label of node.querySelectorAll('foreignObject *, text, tspan')) {
+        const property = label instanceof SVGElement ? 'fill' : 'color';
+        if (isLight(getComputedStyle(label)[property]) === isLightFill) {
+          label.style.setProperty(property, isLightFill ? '#1f1f1f' : '#f5f5f5', 'important');
+        }
+      }
+    }
+  };
+  mermaid.initialize({
+    startOnLoad: false,
+    securityLevel: 'strict',
+    suppressErrorRendering: true,
+    theme: getComputedStyle(document.documentElement).colorScheme === 'dark' ? 'dark' : 'default',
+    fontFamily: getComputedStyle(document.body).fontFamily,
+  });
+  for (const [index, block] of document.querySelectorAll('.mermaid-block').entries()) {
+    const pre = block.querySelector('pre');
+    try {
+      const { svg } = await mermaid.render(`mermaid-diagram-${index}`, pre.textContent);
+      const diagram = document.createElement('div');
+      diagram.className = 'mermaid-diagram';
+      diagram.innerHTML = svg;
+      pre.after(diagram);
+      block.classList.add('rendered');
+      ensureReadableLabels(diagram);
+      const image = diagram.querySelector('svg');
+      const fullWidth = image.viewBox.baseVal.width;
+      if (fullWidth > image.getBoundingClientRect().width + 1) {
+        diagram.style.setProperty('--full-width', `${fullWidth}px`);
+        diagram.classList.add('zoomable');
+        diagram.addEventListener('click', () => diagram.classList.toggle('full-size'));
+      }
+    } catch (error) {
+      const label = block.querySelector('.code-header span');
+      label.textContent += ' · could not render diagram';
+      label.title = error?.message ?? String(error);
+      block.classList.add('failed');
+    }
+  }
+  window.scrollToInitialFragment?.();
+})();
+"#;
 
 #[derive(Clone, Debug)]
 pub struct MarkdownThemeColors {
@@ -136,10 +198,15 @@ pub fn render_markdown_document(
         Some(frag) if !frag.is_empty() => {
             let json_frag = serde_json::to_string(frag).unwrap_or_else(|_| "\"\"".to_string());
             format!(
-                "window.addEventListener('DOMContentLoaded', () => {{ const el = document.getElementById({json_frag}); if (el) el.scrollIntoView(); }});"
+                "window.scrollToInitialFragment = () => document.getElementById({json_frag})?.scrollIntoView(); window.addEventListener('DOMContentLoaded', window.scrollToInitialFragment);"
             )
         }
         _ => String::new(),
+    };
+    let mermaid_scripts = if body_html.contains(MERMAID_BLOCK_OPENING_TAG) {
+        mermaid_scripts()
+    } else {
+        String::new()
     };
 
     format!(
@@ -263,6 +330,19 @@ code {{
   font-size: 12.5px;
   white-space: pre;
 }}
+.mermaid-block.rendered pre {{ display: none; }}
+.mermaid-diagram {{
+  padding: 16px;
+  overflow-x: auto;
+  text-align: center;
+}}
+.mermaid-diagram svg {{ height: auto; }}
+.mermaid-diagram.zoomable {{ cursor: zoom-in; }}
+.mermaid-diagram.full-size {{ cursor: zoom-out; }}
+.mermaid-diagram.full-size svg {{
+  width: var(--full-width);
+  max-width: none !important;
+}}
 .copy-btn {{
   font-family: inherit;
   font-size: 11px;
@@ -369,6 +449,7 @@ document.addEventListener('click', (e) => {{
 }});
 {initial_fragment_js}
 </script>
+{mermaid_scripts}
 </body>
 </html>"#,
         bg = theme.bg,
@@ -380,6 +461,20 @@ document.addEventListener('click', (e) => {{
         accent = theme.accent,
         code_bg = theme.code_bg,
     )
+}
+
+/// Returns the script elements that draw the Mermaid blocks of a page.
+fn mermaid_scripts() -> String {
+    match ASSETS.get(MERMAID_LIBRARY_PATH) {
+        Ok(library) => {
+            let library = String::from_utf8_lossy(&library);
+            format!("<script>{library}</script>\n<script>{RENDER_MERMAID_BLOCKS_JS}</script>")
+        }
+        Err(error) => {
+            log::error!("Failed to load the Mermaid library: {error:#}");
+            String::new()
+        }
+    }
 }
 
 type RefMap = HashMap<String, (String, Option<String>)>;
@@ -908,7 +1003,12 @@ fn render_blocks(lines: &[&str], refs: &RefMap, slugger: &mut Slugger, out: &mut
                 out.push_str("</code></pre></div>\n");
             } else {
                 let escaped_lang = escape_html(lang);
-                out.push_str("<div class=\"code-block\"><div class=\"code-header\"><span>");
+                out.push_str(if lang.eq_ignore_ascii_case("mermaid") {
+                    MERMAID_BLOCK_OPENING_TAG
+                } else {
+                    "<div class=\"code-block\">"
+                });
+                out.push_str("<div class=\"code-header\"><span>");
                 out.push_str(&escaped_lang);
                 out.push_str("</span><button class=\"copy-btn\" type=\"button\">Copy</button></div><pre><code class=\"language-");
                 out.push_str(&escaped_lang);

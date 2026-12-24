@@ -18,6 +18,11 @@ use warpui_core::AssetProvider;
 // Lite builds hide onboarding and marketing modals, so omit `async/png/` artwork while retaining
 // `async/jpg/` theme backgrounds.
 #[cfg_attr(feature = "lite_assets", exclude = "async/png/**")]
+// Page scripts run in the embedded web view, which only the macOS GUI has.
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "standalone"),
+    exclude = "bundled/js/**"
+)]
 pub struct Assets;
 
 impl AssetProvider for Assets {
@@ -54,6 +59,12 @@ mod tests {
                 .get("bundled/svg/warpx-logo-with-dark-title.svg")
                 .is_ok()
         );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "standalone")))]
+    #[test]
+    fn embeds_mermaid_library() {
+        assert!(Assets.get("bundled/js/mermaid-11.17.2.min.js").is_ok());
     }
 
     #[cfg(not(feature = "standalone"))]
