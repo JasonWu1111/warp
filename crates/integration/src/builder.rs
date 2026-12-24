@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::time::Duration;
 
+use settings::Setting as _;
+use warp::terminal::general_settings::PrewarmShell;
 use warpui_core::integration::{self, PersistedDataMap, TestDriver, TestSetupUtils, TestStep};
 use warpui_core::{App, WindowId};
 use warpui_extras::user_preferences::UserPreferences;
@@ -166,8 +168,13 @@ impl Builder {
         let Self {
             inner,
             mut setup,
-            user_prefs,
+            mut user_prefs,
         } = self;
+
+        // A spare shell runs the test's rc files at an unpredictable time.
+        user_prefs
+            .entry(PrewarmShell::storage_key().to_owned())
+            .or_insert_with(|| false.to_string());
 
         let inner = inner.with_setup(move |utils| {
             let dir = utils.test_dir();

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 
 use warp_core::channel::ChannelState;
 
@@ -23,6 +23,11 @@ pub fn add_session_focus_env_vars(env_vars: &mut HashMap<OsString, OsString>, se
         OsString::from(FOCUS_URL_ENV),
         OsString::from(session_focus_url(&session_uuid_hex)),
     );
+}
+
+/// Returns whether `name` is one of the variables set by [`add_session_focus_env_vars`].
+pub fn is_session_focus_env_var(name: &OsStr) -> bool {
+    name == TERMINAL_SESSION_UUID_ENV || name == FOCUS_URL_ENV
 }
 
 #[cfg(test)]

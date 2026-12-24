@@ -53,6 +53,9 @@ pub struct EventLoop<P: local_tty::EventedPty, M: ActiveTerminal> {
     /// be emitted at a later stage (i.e. when we have a better idea
     /// of what the bytes from the PTY actually meant).
     event_listener: ChannelEventListener,
+
+    /// Output to process before anything read from the PTY.
+    replayed_output: Vec<u8>,
 }
 
 /// Helper type which tracks how much of a buffer has been written.
@@ -159,7 +162,28 @@ where
             rx,
             terminal,
             event_listener,
+            replayed_output: Vec::new(),
         }
+    }
+
+    /// Processes output that the shell printed before this event loop took over its PTY.
+    pub fn with_replayed_output(mut self, output: Vec<u8>) -> Self {
+        self.replayed_output = output;
+        self
+    }
+
+    fn process_replayed_output(&mut self, state: &mut State) {
+        if self.replayed_output.is_empty() {
+            return;
+        }
+        let output = std::mem::take(&mut self.replayed_output);
+        // The programs that queried the terminal have finished, so the shell would read a
+        // response as typed input.
+        let mut ignored_responses = Vec::new();
+        state
+            .parser
+            .parse_bytes(&mut *self.terminal.lock(), &output, &mut ignored_responses);
+        self.event_listener.send_wakeup_event();
     }
 
     /// Drain the channel.
@@ -344,6 +368,7 @@ where
 
                 let mut state = State::default();
                 let mut buf = [0u8; READ_BUFFER_SIZE];
+                self.process_replayed_output(&mut state);
 
                 // Keep track of whether we've "drained" read and write
                 // readiness.  Once we receive a read or write readiness event,

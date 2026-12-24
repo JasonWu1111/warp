@@ -9,6 +9,7 @@ use std::mem::MaybeUninit;
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::{io, ptr};
 
 use anyhow::{Context as _, Error, Result};
@@ -31,6 +32,7 @@ use warp_errors::report_if_error;
 use warpui_core::{AppContext, SingletonEntity};
 
 use super::event_loop::{PTY_TOKEN, SIGNALS_TOKEN};
+use super::server::{ServerOwnedPtyHandle, TerminalServerClient};
 use super::spawner::{PtyHandle, PtySpawnHooks, PtySpawnInfo, PtySpawner};
 use super::{ChildEvent, EventedPty, EventedReadWrite, PtyOptions, SizeInfo};
 use crate::ASSETS;
@@ -594,6 +596,30 @@ impl Pty {
         hooks: &dyn PtySpawnHooks,
         ctx: &mut AppContext,
     ) -> Result<Self> {
+        Self::spawn_with(options, |options| {
+            PtySpawner::handle(ctx).update(ctx, |pty_spawner, ctx| {
+                pty_spawner.spawn_pty(options, hooks, ctx)
+            })
+        })
+    }
+
+    /// Creates a pty that is owned by the terminal server. Unlike [`Self::new`], this can be
+    /// called from any thread.
+    pub fn new_via_server(options: PtyOptions, client: Arc<TerminalServerClient>) -> Result<Self> {
+        Self::spawn_with(options, |options| {
+            let result = client.spawn_pty(options)?;
+            let handle = ServerOwnedPtyHandle {
+                pid: result.pid,
+                client,
+            };
+            Ok((result, Box::new(handle) as Box<dyn PtyHandle>))
+        })
+    }
+
+    fn spawn_with(
+        options: PtyOptions,
+        spawn: impl FnOnce(PtyOptions) -> Result<(PtySpawnResult, Box<dyn PtyHandle>)>,
+    ) -> Result<Self> {
         let size = options.size;
         let shell = options.shell_starter.shell_type();
 
@@ -601,10 +627,7 @@ impl Pty {
         let signals = Signals::new([signal_hook::consts::SIGCHLD])
             .context("error preparing signal handling")?;
 
-        let (PtySpawnResult { pid, leader_fd }, pty_handle) = PtySpawner::handle(ctx)
-            .update(ctx, |pty_spawner, ctx| {
-                pty_spawner.spawn_pty(options, hooks, ctx)
-            })?;
+        let (PtySpawnResult { pid, leader_fd }, pty_handle) = spawn(options)?;
 
         log::info!(
             "Successfully spawned child {} process with pid {}",

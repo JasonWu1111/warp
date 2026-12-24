@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 
 use settings::Setting as _;
 use warp_core::semantic_selection::SemanticSelection;
@@ -175,6 +177,9 @@ pub struct PromptRenderHelper {
     input_render_state_model_handle: ModelHandle<InputRenderStateModel>,
 
     ai_input_model: ModelHandle<BlocklistAIInputModel>,
+
+    /// Shared with clones, because the editor's decorator elements render from one.
+    is_command_queued: Rc<Cell<bool>>,
 }
 
 #[derive(Clone, Copy)]
@@ -208,7 +213,13 @@ impl PromptRenderHelper {
             prompt_parent_view_id: parent_view_id,
             input_render_state_model_handle,
             ai_input_model,
+            is_command_queued: Rc::new(Cell::new(false)),
         }
+    }
+
+    /// Sets whether the starting message mentions that a command runs once the shell is ready.
+    pub(in crate::terminal) fn set_is_command_queued(&self, is_command_queued: bool) {
+        self.is_command_queued.set(is_command_queued);
     }
 
     pub fn prompt_view(&self) -> &ViewHandle<PromptDisplay> {
@@ -282,7 +293,10 @@ impl PromptRenderHelper {
         app: &AppContext,
     ) -> Text {
         let prompt_colors: PromptColors = appearance.theme().clone().into();
-        let prompt_message = self.bootstrapping_shell_message(model, self.sessions.as_ref(app));
+        let mut prompt_message = self.bootstrapping_shell_message(model, self.sessions.as_ref(app));
+        if self.is_command_queued.get() {
+            prompt_message.push_str(" (command queued)");
+        }
         Text::new_inline(
             prompt_message,
             appearance.monospace_font_family(),

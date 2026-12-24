@@ -106,6 +106,19 @@ define_settings_group!(GeneralSettings, settings: [
         toml_path: "general.show_token_usage_indicator",
         description: "Whether to display the CLI agent token usage pill in the top-right toolbar.",
     },
+    prewarm_shell: PrewarmShell {
+        type: bool,
+        default: true,
+        supported_platforms: SupportedPlatforms::OR(
+            SupportedPlatforms::MAC.into(),
+            SupportedPlatforms::LINUX.into(),
+        ),
+        sync_to_cloud: SyncToCloud::Never,
+        surface: settings::SettingSurfaces::GUI,
+        private: false,
+        toml_path: "general.prewarm_shell",
+        description: "Whether to keep a zsh ready in the background, with its startup files already loaded, so that new tabs open faster.",
+    },
     welcome_tips_features_used: WelcomeTipsFeaturesUsed {
         type: HashSet<Tip>,
         default: HashSet::new(),
