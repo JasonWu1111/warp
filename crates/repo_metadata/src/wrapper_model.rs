@@ -355,6 +355,21 @@ impl RepoMetadataModel {
         })
     }
 
+    /// Re-scans a tracked local repository or lazy-loaded directory from disk in the background,
+    /// preserving any expanded lazy or gitignored subdirectories.
+    #[cfg(feature = "local_fs")]
+    pub fn refresh_repository(
+        &self,
+        repo_path: &StandardizedPath,
+        expanded_dirs: Vec<StandardizedPath>,
+        ctx: &mut ModelContext<Self>,
+    ) -> Result<(), RepoMetadataError> {
+        let repo_path = repo_path.clone();
+        self.local.update(ctx, |local, ctx| {
+            local.refresh_repository(&repo_path, expanded_dirs, ctx)
+        })
+    }
+
     /// Loads a specific directory inside an already-tracked local tree and returns a future that
     /// resolves once the async load has been applied or rejected.
     #[cfg(feature = "local_fs")]

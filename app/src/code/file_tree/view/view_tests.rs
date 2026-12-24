@@ -1219,3 +1219,73 @@ fn absorbed_descendant_is_unregistered_from_lazy_loaded_paths() {
         });
     });
 }
+
+#[test]
+fn refresh_rescans_disk_and_shows_new_files_and_folders() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use futures::channel::oneshot;
+    use repo_metadata::RepoMetadataEvent;
+    use warpui::r#async::FutureExt as _;
+
+    VirtualFS::test("file_tree_manual_refresh", |dirs, mut vfs| {
+        vfs.mkdir("project/sub")
+            .with_files(vec![Stub::FileWithContent("project/existing.txt", "ok")]);
+        let project = dirs.tests().join("project");
+        let sub = project.join("sub");
+
+        App::test((), |mut app| async move {
+            let (_, repository_metadata_model) = initialize_app(&mut app);
+            let (_, file_tree_view) = app.add_window(WindowStyle::NotStealFocus, FileTreeView::new);
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.set_is_active(true, ctx);
+                view.set_root_directories(vec![project.clone()], ctx);
+            });
+            await_repository_indexed(&mut app, &repository_metadata_model, &project).await;
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.toggle_folder_expansion(&std_path(&project), &std_path(&sub), ctx);
+            });
+            await_directory_loaded(&mut app, &repository_metadata_model, &project, &sub).await;
+
+            // Create a new top-level folder and a new file inside the expanded subdir.
+            let new_dir = project.join("brand_new_dir");
+            let new_sub_file = sub.join("added.txt");
+            std::fs::create_dir(&new_dir).unwrap();
+            std::fs::write(&new_sub_file, "fresh").unwrap();
+
+            let (tx, rx) = oneshot::channel();
+            let tx_cell = Rc::new(RefCell::new(Some(tx)));
+            let expected_id = RepositoryIdentifier::local(std_path(&project));
+            app.update(|ctx| {
+                ctx.subscribe_to_model(&repository_metadata_model, move |_, event, _ctx| {
+                    if let RepoMetadataEvent::FileTreeEntryUpdated { id, .. } = event
+                        && *id == expected_id
+                        && let Some(tx) = tx_cell.borrow_mut().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                });
+            });
+
+            file_tree_view.update(&mut app, |view, ctx| {
+                view.refresh(ctx);
+            });
+
+            rx.with_timeout(Duration::from_secs(5))
+                .await
+                .expect("timed out waiting for file tree refresh")
+                .expect("refresh sender dropped");
+            futures_lite::future::yield_now().await;
+
+            file_tree_view.read(&app, |view, _ctx| {
+                let paths = flattened_paths(view, &project);
+                assert!(paths.contains(&std_path(&new_dir)));
+                assert!(paths.contains(&std_path(&new_sub_file)));
+            });
+        });
+    });
+}

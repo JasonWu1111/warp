@@ -43,6 +43,8 @@ impl LocalRepoMetadataModel {
             #[cfg(feature = "local_fs")]
             watcher_update_tasks: Default::default(),
             #[cfg(feature = "local_fs")]
+            pending_watcher_updates: Default::default(),
+            #[cfg(feature = "local_fs")]
             watcher: Default::default(),
             emit_incremental_updates: false,
             force_included_paths: Default::default(),
@@ -3683,5 +3685,287 @@ fn lazy_root_created_directory_inserted_as_placeholder() {
             eager_root.get(&nested_std).is_some(),
             "eager root should materialize the subtree"
         );
+    });
+}
+
+#[cfg(feature = "local_fs")]
+#[test]
+fn watcher_event_updates_both_parent_and_nested_repositories() {
+    VirtualFS::test("watcher_nested_repos_both_updated", |dirs, mut vfs| {
+        vfs.mkdir("parent/child");
+        let parent_local = dirs.tests().join("parent");
+        let child_local = parent_local.join("child");
+        let parent_std = StandardizedPath::from_local_canonicalized(&parent_local).unwrap();
+        let child_std = StandardizedPath::from_local_canonicalized(&child_local).unwrap();
+
+        App::test((), |mut app| async move {
+            let model_handle = app.add_model(|_| LocalRepoMetadataModel::new_for_test());
+            model_handle.update(&mut app, |model, ctx| {
+                let mut parent_entry = Entry::Directory(DirectoryEntry {
+                    path: parent_std.clone(),
+                    children: vec![Entry::Directory(DirectoryEntry {
+                        path: child_std.clone(),
+                        children: Vec::new(),
+                        ignored: false,
+                        loaded: true,
+                    })],
+                    ignored: false,
+                    loaded: true,
+                });
+                let _ = &mut parent_entry;
+                model
+                    .add_repository_internal(
+                        parent_std.clone(),
+                        FileTreeState::new(parent_entry, Vec::new(), None),
+                        RootWatchMode::Recursive,
+                        ctx,
+                    )
+                    .unwrap();
+                model
+                    .add_repository_internal(
+                        child_std.clone(),
+                        empty_repo_state(&child_std),
+                        RootWatchMode::Recursive,
+                        ctx,
+                    )
+                    .unwrap();
+            });
+
+            let new_file_local = child_local.join("fresh.rs");
+            std::fs::write(&new_file_local, "fn main() {}").unwrap();
+            let new_file_std = StandardizedPath::from_local_canonicalized(&new_file_local).unwrap();
+
+            let updated_repos = Rc::new(RefCell::new(std::collections::HashSet::new()));
+            let (tx, rx) = oneshot::channel();
+            let tx_cell = Rc::new(RefCell::new(Some(tx)));
+            let updated_for_cb = updated_repos.clone();
+            app.update(|ctx| {
+                ctx.subscribe_to_model(&model_handle, move |_, event, _ctx| {
+                    if let RepositoryMetadataEvent::FileTreeEntryUpdated { path, .. } = event {
+                        let mut set = updated_for_cb.borrow_mut();
+                        set.insert(path.clone());
+                        if set.len() == 2
+                            && let Some(tx) = tx_cell.borrow_mut().take()
+                        {
+                            let _ = tx.send(());
+                        }
+                    }
+                });
+            });
+
+            model_handle.update(&mut app, |model, ctx| {
+                model.handle_watcher_event(
+                    &BulkFilesystemWatcherEvent {
+                        added: std::collections::HashSet::from([new_file_local]),
+                        ..Default::default()
+                    },
+                    ctx,
+                );
+            });
+
+            rx.with_timeout(Duration::from_secs(5))
+                .await
+                .expect("timed out waiting for parent and child updates")
+                .expect("sender dropped");
+
+            model_handle.read(&app, |model, _ctx| {
+                assert!(
+                    model
+                        .get_repository(&parent_std)
+                        .unwrap()
+                        .entry
+                        .contains(&new_file_std)
+                );
+                assert!(
+                    model
+                        .get_repository(&child_std)
+                        .unwrap()
+                        .entry
+                        .contains(&new_file_std)
+                );
+            });
+        });
+    });
+}
+
+#[cfg(feature = "local_fs")]
+#[test]
+fn refresh_repository_picks_up_new_entries_and_preserves_expanded_ignored_dirs() {
+    VirtualFS::test(
+        "refresh_repo_preserves_expanded_ignored",
+        |dirs, mut vfs| {
+            vfs.mkdir("repo/ignored_dir").with_files(vec![
+                Stub::FileWithContent("repo/.gitignore", "ignored_dir/\n"),
+                Stub::FileWithContent("repo/existing.txt", "hello"),
+                Stub::FileWithContent("repo/ignored_dir/old.txt", "old"),
+            ]);
+            let repo_local = dirs.tests().join("repo");
+            let ignored_dir_local = repo_local.join("ignored_dir");
+            let repo_std = StandardizedPath::from_local_canonicalized(&repo_local).unwrap();
+            let ignored_dir_std =
+                StandardizedPath::from_local_canonicalized(&ignored_dir_local).unwrap();
+
+            App::test((), |mut app| async move {
+                let model_handle = app.add_model(|_| LocalRepoMetadataModel::new_for_test());
+                model_handle.update(&mut app, |model, ctx| {
+                    model
+                        .add_repository_internal(
+                            repo_std.clone(),
+                            empty_repo_state(&repo_std),
+                            RootWatchMode::Recursive,
+                            ctx,
+                        )
+                        .unwrap();
+                });
+
+                // Create a brand new file and folder on disk without going through the watcher.
+                let new_file_local = repo_local.join("created_later.txt");
+                let new_dir_local = repo_local.join("new_folder");
+                let new_ignored_file_local = ignored_dir_local.join("fresh_ignored.txt");
+                std::fs::write(&new_file_local, "new").unwrap();
+                std::fs::create_dir(&new_dir_local).unwrap();
+                std::fs::write(&new_ignored_file_local, "ignored").unwrap();
+
+                let new_file_std =
+                    StandardizedPath::from_local_canonicalized(&new_file_local).unwrap();
+                let new_dir_std =
+                    StandardizedPath::from_local_canonicalized(&new_dir_local).unwrap();
+                let new_ignored_file_std =
+                    StandardizedPath::from_local_canonicalized(&new_ignored_file_local).unwrap();
+
+                model_handle.update(&mut app, |model, ctx| {
+                    model
+                        .refresh_repository(&repo_std, vec![ignored_dir_std.clone()], ctx)
+                        .unwrap();
+                });
+                await_build_tasks_for_repo(&mut app, &model_handle, &repo_std).await;
+
+                model_handle.read(&app, |model, _ctx| {
+                    let state = model
+                        .get_repository(&repo_std)
+                        .expect("repo should be indexed");
+                    assert!(state.entry.contains(&new_file_std));
+                    assert!(state.entry.contains(&new_dir_std));
+                    assert!(state.entry.contains(&new_ignored_file_std));
+                });
+            });
+        },
+    );
+}
+
+#[cfg(feature = "local_fs")]
+#[test]
+fn watcher_events_during_pending_index_are_replayed_after_completion() {
+    VirtualFS::test("watcher_queued_while_pending", |dirs, mut vfs| {
+        vfs.mkdir("repo");
+        let repo_local = dirs.tests().join("repo");
+        let repo_std = StandardizedPath::from_local_canonicalized(&repo_local).unwrap();
+        let added_local = repo_local.join("arrived_during_index.txt");
+        std::fs::write(&added_local, "hi").unwrap();
+        let added_std = StandardizedPath::from_local_canonicalized(&added_local).unwrap();
+
+        App::test((), |mut app| async move {
+            let model_handle = app.add_model(|_| LocalRepoMetadataModel::new_for_test());
+            let (tx, rx) = oneshot::channel();
+            let tx_cell = Rc::new(RefCell::new(Some(tx)));
+            let repo_for_cb = repo_std.clone();
+            app.update(|ctx| {
+                ctx.subscribe_to_model(&model_handle, move |_, event, _ctx| {
+                    if let RepositoryMetadataEvent::FileTreeEntryUpdated { path, .. } = event
+                        && path == &repo_for_cb
+                        && let Some(tx) = tx_cell.borrow_mut().take()
+                    {
+                        let _ = tx.send(());
+                    }
+                });
+            });
+
+            // Simulate indexing in flight (`Pending`) while a watcher event arrives.
+            model_handle.update(&mut app, |model, ctx| {
+                model.replace_repository_state(repo_std.clone(), IndexedRepoState::pending());
+                model.handle_watcher_event(
+                    &BulkFilesystemWatcherEvent {
+                        added: std::collections::HashSet::from([added_local]),
+                        ..Default::default()
+                    },
+                    ctx,
+                );
+                assert!(model.pending_watcher_updates.contains_key(&repo_std));
+
+                // Complete indexing with an empty tree snapshot (predating the new file).
+                model
+                    .add_repository_internal(
+                        repo_std.clone(),
+                        empty_repo_state(&repo_std),
+                        RootWatchMode::Recursive,
+                        ctx,
+                    )
+                    .unwrap();
+            });
+
+            rx.with_timeout(Duration::from_secs(5))
+                .await
+                .expect("timed out waiting for replayed watcher update")
+                .expect("sender dropped");
+
+            model_handle.read(&app, |model, _ctx| {
+                assert!(
+                    model
+                        .get_repository(&repo_std)
+                        .unwrap()
+                        .entry
+                        .contains(&added_std)
+                );
+            });
+        });
+    });
+}
+
+#[cfg(feature = "local_fs")]
+#[test]
+fn rescan_watcher_event_refreshes_affected_repository() {
+    VirtualFS::test("watcher_rescan_event_refreshes", |dirs, mut vfs| {
+        vfs.mkdir("repo");
+        let repo_local = dirs.tests().join("repo");
+        let repo_std = StandardizedPath::from_local_canonicalized(&repo_local).unwrap();
+
+        App::test((), |mut app| async move {
+            let model_handle = app.add_model(|_| LocalRepoMetadataModel::new_for_test());
+            model_handle.update(&mut app, |model, ctx| {
+                model
+                    .add_repository_internal(
+                        repo_std.clone(),
+                        empty_repo_state(&repo_std),
+                        RootWatchMode::Recursive,
+                        ctx,
+                    )
+                    .unwrap();
+            });
+
+            let new_file_local = repo_local.join("after_rescan.txt");
+            std::fs::write(&new_file_local, "content").unwrap();
+            let new_file_std = StandardizedPath::from_local_canonicalized(&new_file_local).unwrap();
+
+            model_handle.update(&mut app, |model, ctx| {
+                model.handle_watcher_event(
+                    &BulkFilesystemWatcherEvent {
+                        rescan: std::collections::HashSet::from([repo_local.clone()]),
+                        ..Default::default()
+                    },
+                    ctx,
+                );
+            });
+            await_build_tasks_for_repo(&mut app, &model_handle, &repo_std).await;
+
+            model_handle.read(&app, |model, _ctx| {
+                assert!(
+                    model
+                        .get_repository(&repo_std)
+                        .unwrap()
+                        .entry
+                        .contains(&new_file_std)
+                );
+            });
+        });
     });
 }
