@@ -2,6 +2,24 @@
 
 All notable personal customizations and releases of **WarpX** (on branch `my-warp-lite`) are documented in this file.
 
+## [0.1.8] - 2026-12-24
+
+### Added
+- **Instant new shell tabs**:
+  - Keeps one spare zsh session started in the background and attaches it when a new tab opens, so the prompt appears without waiting for shell startup files. Controlled by `general.prewarm_shell` (on by default), available in Settings and the Command Palette.
+- **Mermaid diagrams in the right drawer Markdown preview**:
+  - Renders `mermaid` code blocks as diagrams with a bundled copy of Mermaid `11.17.2` that works offline, follows the light / dark theme, and toggles between fitted and full size on click. Blocks that cannot be rendered keep showing their source.
+- **Manual refresh in the File Explorer**:
+  - Added a `Refresh file tree` button to the Project Explorer header that re-scans local directories and keeps expanded folders open.
+
+### Improved
+- **Smoother UI while repositories are indexed**:
+  - Builds the file tree of large repositories on a background thread, so indexing many repositories at startup does not stall tabs and previews.
+- **File tree sync with changes on disk**:
+  - Picks up files created during indexing, inside nested repositories, or after macOS drops watcher events.
+- **Right drawer previews**:
+  - Shows the themed panel background instead of a white page while a preview loads.
+
 ## [0.1.7] - 2026-12-13
 
 ### Added
