@@ -1288,6 +1288,54 @@ impl FileTreeView {
         ctx.notify();
     }
 
+    /// Re-scans all displayed local directories from disk while preserving expanded folders.
+    #[cfg(feature = "local_fs")]
+    pub fn refresh(&mut self, ctx: &mut ViewContext<Self>) {
+        use repo_metadata::RepositoryIdentifier;
+
+        let mut backing_roots: HashMap<StandardizedPath, HashSet<StandardizedPath>> =
+            HashMap::new();
+        let mut unindexed_roots: Vec<StandardizedPath> = Vec::new();
+
+        for root_path in &self.displayed_directories {
+            let Some(root_dir) = self.root_directories.get(root_path) else {
+                continue;
+            };
+            if root_dir.is_remote() {
+                continue;
+            }
+            let backing_root = (**root_dir.entry.root_directory()).clone();
+            let id = RepositoryIdentifier::local(backing_root.clone());
+            if RepoMetadataModel::as_ref(ctx).has_repository(&id, ctx) {
+                backing_roots
+                    .entry(backing_root)
+                    .or_default()
+                    .extend(root_dir.expanded_folders.iter().cloned());
+            } else {
+                unindexed_roots.push(root_path.clone());
+            }
+        }
+
+        if !backing_roots.is_empty() {
+            self.repository_metadata_model
+                .update(ctx, |model: &mut RepoMetadataModel, ctx| {
+                    for (backing_root, expanded_dirs) in backing_roots {
+                        let expanded: Vec<StandardizedPath> = expanded_dirs.into_iter().collect();
+                        if let Err(error) = model.refresh_repository(&backing_root, expanded, ctx) {
+                            log::warn!("Failed to refresh directory {backing_root}: {error}");
+                        }
+                    }
+                });
+        }
+
+        if !unindexed_roots.is_empty() {
+            self.update_directory_contents(&unindexed_roots, false, ctx);
+        }
+    }
+
+    #[cfg(not(feature = "local_fs"))]
+    pub fn refresh(&mut self, _ctx: &mut ViewContext<Self>) {}
+
     /// Updates the contents of the directories in the file tree.
     /// Will not add new root directories to the file tree.
     #[cfg(feature = "local_fs")]

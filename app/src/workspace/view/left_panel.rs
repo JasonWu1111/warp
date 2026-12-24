@@ -91,6 +91,7 @@ pub enum LeftPanelAction {
     WarpDrive,
     ConversationListView,
     SignIn,
+    RefreshFileTree,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,6 +221,7 @@ pub struct ToolbeltButtonConfig {
 pub struct LeftPanelView {
     resizable_state_handle: ResizableStateHandle,
     mouse_state_handles: MouseStateHandles,
+    refresh_file_tree_button_mouse_state: MouseStateHandle,
     close_button_mouse_state: MouseStateHandle,
     warp_drive_view: ViewHandle<DrivePanel>,
     conversation_list_view: ViewHandle<ConversationListView>,
@@ -481,6 +483,7 @@ impl LeftPanelView {
         let mut view = Self {
             resizable_state_handle,
             mouse_state_handles: Default::default(),
+            refresh_file_tree_button_mouse_state: Default::default(),
             close_button_mouse_state: Default::default(),
             warp_drive_view,
             conversation_list_view,
@@ -1120,6 +1123,31 @@ impl Entity for LeftPanelView {
 }
 
 impl LeftPanelView {
+    fn refresh_file_tree_button(&self, appearance: &Appearance) -> Box<dyn Element> {
+        let tooltip = appearance
+            .ui_builder()
+            .tool_tip("Refresh file tree".to_string())
+            .build()
+            .finish();
+        let icon_color = appearance
+            .theme()
+            .sub_text_color(appearance.theme().background());
+        icon_button_with_color(
+            appearance,
+            icons::Icon::Refresh,
+            false,
+            self.refresh_file_tree_button_mouse_state.clone(),
+            icon_color,
+        )
+        .with_tooltip(move || tooltip)
+        .build()
+        .on_click(move |ctx, _, _| {
+            ctx.dispatch_typed_action(LeftPanelAction::RefreshFileTree);
+        })
+        .with_cursor(Cursor::PointingHand)
+        .finish()
+    }
+
     fn close_button(&self, appearance: &Appearance, app: &AppContext) -> Box<dyn Element> {
         let ui_builder = appearance.ui_builder().clone();
         let tooltip_keybinding =
@@ -1170,7 +1198,7 @@ impl LeftPanelView {
                 LeftPanelAction::ConversationListView => {
                     self.active_view.get() == ToolPanelView::ConversationListView
                 }
-                LeftPanelAction::SignIn => false,
+                LeftPanelAction::SignIn | LeftPanelAction::RefreshFileTree => false,
             };
         }
     }
@@ -1327,6 +1355,13 @@ impl LeftPanelView {
             LeftPanelAction::SignIn => {
                 ctx.emit(LeftPanelEvent::SignInRequested);
             }
+            LeftPanelAction::RefreshFileTree => {
+                if let Some(file_tree_view) = self.active_file_tree_view(ctx) {
+                    file_tree_view.update(ctx, |view, ctx| {
+                        view.refresh(ctx);
+                    });
+                }
+            }
         }
     }
 
@@ -1474,6 +1509,9 @@ impl View for LeftPanelView {
                             LeftPanelAction::SignIn => {
                                 self.mouse_state_handles.sign_in_button.clone()
                             }
+                            LeftPanelAction::RefreshFileTree => {
+                                self.refresh_file_tree_button_mouse_state.clone()
+                            }
                         };
                         Self::render_button(button_config, mouse_state, appearance)
                     }))
@@ -1548,6 +1586,21 @@ impl View for LeftPanelView {
                 Flex::row().finish()
             };
 
+            let header_right = if active_view == ToolPanelView::ProjectExplorer
+                && availability == ToolPanelAvailability::Available
+                && self.active_file_tree_view(app).is_some()
+            {
+                Flex::row()
+                    .with_cross_axis_alignment(CrossAxisAlignment::Center)
+                    .with_spacing(4.0)
+                    .with_main_axis_size(MainAxisSize::Min)
+                    .with_child(self.refresh_file_tree_button(appearance))
+                    .with_child(self.close_button(appearance, app))
+                    .finish()
+            } else {
+                self.close_button(appearance, app)
+            };
+
             let header_row = Container::new(
                 ConstrainedBox::new(
                     Flex::row()
@@ -1555,7 +1608,7 @@ impl View for LeftPanelView {
                         .with_main_axis_alignment(MainAxisAlignment::SpaceBetween)
                         .with_cross_axis_alignment(CrossAxisAlignment::Center)
                         .with_child(Shrinkable::new(1.0, header_left).finish())
-                        .with_child(self.close_button(appearance, app))
+                        .with_child(header_right)
                         .finish(),
                 )
                 .with_height(PANE_HEADER_HEIGHT)

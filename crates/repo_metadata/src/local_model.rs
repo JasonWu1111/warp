@@ -63,8 +63,8 @@ cfg_if::cfg_if! {
         use watcher::{BulkFilesystemWatcher, BulkFilesystemWatcherEvent};
         use warpui_core::SingletonEntity as _;
 
-        /// Duration between filesystem watch events in seconds
-        const FILESYSTEM_WATCHER_DEBOUNCE_SECS: u64 = 1;
+        /// Duration between filesystem watch events in milliseconds
+        const FILESYSTEM_WATCHER_DEBOUNCE_MILLIS: u64 = 200;
     }
 }
 
@@ -234,6 +234,7 @@ impl BuildTaskKey {
 enum BuildTaskKind {
     Index,
     DirectoryLoad,
+    Refresh,
 }
 
 struct BuildTask {
@@ -261,6 +262,10 @@ pub struct LocalRepoMetadataModel {
     /// Spawned watcher update tasks keyed by repository root, then spawned future.
     #[cfg(feature = "local_fs")]
     watcher_update_tasks: HashMap<StandardizedPath, HashMap<FutureId, SpawnedFutureHandle>>,
+    /// Watcher updates queued while an earlier watcher task or initial index is in flight
+    /// for the same repository root, preventing out-of-order tree overwrites.
+    #[cfg(feature = "local_fs")]
+    pending_watcher_updates: HashMap<StandardizedPath, RepoUpdate>,
     /// File system watcher for monitoring changes.
     #[cfg(feature = "local_fs")]
     watcher: Option<ModelHandle<BulkFilesystemWatcher>>,
@@ -293,6 +298,42 @@ struct RepoUpdate {
     added: Vec<PathBuf>,
     deleted: Vec<PathBuf>,
     moved: HashMap<PathBuf, PathBuf>,
+}
+
+impl RepoUpdate {
+    #[cfg(feature = "local_fs")]
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.deleted.is_empty() && self.moved.is_empty()
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn push_added(&mut self, path: PathBuf) {
+        if !self.added.contains(&path) {
+            self.added.push(path);
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn push_deleted(&mut self, path: PathBuf) {
+        if !self.deleted.contains(&path) {
+            self.deleted.push(path);
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn merge(&mut self, other: Self) {
+        for path in other.deleted {
+            self.added.retain(|existing| existing != &path);
+            self.push_deleted(path);
+        }
+        for (to_path, from_path) in other.moved {
+            self.added.retain(|existing| existing != &from_path);
+            self.moved.insert(to_path, from_path);
+        }
+        for path in other.added {
+            self.push_added(path);
+        }
+    }
 }
 #[cfg(feature = "local_fs")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -380,6 +421,8 @@ impl LocalRepoMetadataModel {
             #[cfg(feature = "local_fs")]
             watcher_update_tasks: HashMap::new(),
             #[cfg(feature = "local_fs")]
+            pending_watcher_updates: HashMap::new(),
+            #[cfg(feature = "local_fs")]
             watcher: None,
             emit_incremental_updates: false,
             force_included_paths: Vec::new(),
@@ -393,7 +436,7 @@ impl LocalRepoMetadataModel {
             if #[cfg(feature = "local_fs")] {
                 let watcher = ctx.add_model(|ctx| {
                     BulkFilesystemWatcher::new(
-                        std::time::Duration::from_secs(FILESYSTEM_WATCHER_DEBOUNCE_SECS),
+                        std::time::Duration::from_millis(FILESYSTEM_WATCHER_DEBOUNCE_MILLIS),
                         ctx,
                     )
                 });
@@ -584,149 +627,383 @@ impl LocalRepoMetadataModel {
         event: &BulkFilesystemWatcherEvent,
         ctx: &mut ModelContext<Self>,
     ) {
-        // Create a map to collect changes per repository
+        // Handle OS-requested rescans (e.g. macOS FSEvents MustScanSubDirs after dropped events).
+        let mut repos_to_rescan: HashSet<StandardizedPath> = HashSet::new();
+        if event.rescan_all {
+            repos_to_rescan.extend(
+                self.repositories
+                    .iter()
+                    .filter(|(_, state)| matches!(state, IndexedRepoState::Indexed(_)))
+                    .map(|(repo_path, _)| repo_path.clone()),
+            );
+        } else if !event.rescan.is_empty() {
+            for rescan_path in &event.rescan {
+                let Some(std_rescan) = StandardizedPath::try_from_local(rescan_path)
+                    .ok()
+                    .or_else(|| StandardizedPath::from_local_canonicalized(rescan_path).ok())
+                else {
+                    continue;
+                };
+                for (repo_path, state) in &self.repositories {
+                    if matches!(state, IndexedRepoState::Indexed(_))
+                        && (std_rescan.starts_with(repo_path) || repo_path.starts_with(&std_rescan))
+                    {
+                        repos_to_rescan.insert(repo_path.clone());
+                    }
+                }
+            }
+        }
+
+        // Create a map to collect changes per repository.
         let mut repo_updates: HashMap<StandardizedPath, RepoUpdate> = HashMap::new();
         let symlink_target_paths = self.add_symlink_target_updates(event, &mut repo_updates);
 
-        // Process added or updated files
-        for path in event.added_or_updated_iter() {
-            if let Some(repo_path) = self.find_repository_for_watcher_entry_path(path) {
-                let repo_update = repo_updates.entry(repo_path).or_default();
-                repo_update.added.push(path.to_path_buf());
+        // Process newly created paths.
+        for path in &event.added {
+            for repo_path in self.find_repositories_for_watcher_entry_path(path) {
+                if self.should_skip_watcher_upsert(&repo_path, path, false) {
+                    continue;
+                }
+                repo_updates
+                    .entry(repo_path)
+                    .or_default()
+                    .push_added(path.to_path_buf());
             }
         }
 
-        // Process deleted files
+        // Process modified paths (skipping already-tracked directories so mtime bumps don't
+        // trigger wasteful full-subtree rebuilds).
+        for path in &event.modified {
+            for repo_path in self.find_repositories_for_watcher_entry_path(path) {
+                if self.should_skip_watcher_upsert(&repo_path, path, true) {
+                    continue;
+                }
+                repo_updates
+                    .entry(repo_path)
+                    .or_default()
+                    .push_added(path.to_path_buf());
+            }
+        }
+
+        // Process deleted paths.
         for path in &event.deleted {
-            if let Some(repo_path) =
-                self.find_repository_for_path_string(path.to_string_lossy().as_ref())
-            {
-                let repo_update = repo_updates.entry(repo_path).or_default();
-                repo_update.deleted.push(path.to_path_buf());
-            } else if !symlink_target_paths.contains(path) {
+            let matching_repos = self.find_repositories_for_deleted_path(path);
+            if matching_repos.is_empty() && !symlink_target_paths.contains(path) {
                 log::warn!("Deleted file not found in any repo: {path:?} not found in any repo");
             }
+            for repo_path in matching_repos {
+                repo_updates
+                    .entry(repo_path)
+                    .or_default()
+                    .push_deleted(path.to_path_buf());
+            }
         }
 
-        // Process moved files
+        // Process moved paths, including moves that cross repository boundaries.
         for (to_path, from_path) in &event.moved {
-            if let Some(repo_path) = self.find_repository_for_watcher_entry_path(to_path) {
-                let repo_update = repo_updates.entry(repo_path).or_default();
-                repo_update
-                    .moved
-                    .insert(to_path.to_path_buf(), from_path.to_path_buf());
+            let to_repos: HashSet<StandardizedPath> = self
+                .find_repositories_for_watcher_entry_path(to_path)
+                .into_iter()
+                .collect();
+            let from_repos: HashSet<StandardizedPath> = self
+                .find_repositories_for_deleted_path(from_path)
+                .into_iter()
+                .collect();
+
+            for repo_path in to_repos.union(&from_repos) {
+                let in_to = to_repos.contains(repo_path);
+                let in_from = from_repos.contains(repo_path);
+                let repo_update = repo_updates.entry(repo_path.clone()).or_default();
+                match (in_to, in_from) {
+                    (true, true) => {
+                        repo_update
+                            .moved
+                            .insert(to_path.to_path_buf(), from_path.to_path_buf());
+                    }
+                    (true, false) => {
+                        repo_update.push_added(to_path.to_path_buf());
+                    }
+                    (false, true) => {
+                        repo_update.push_deleted(from_path.to_path_buf());
+                    }
+                    (false, false) => {}
+                }
             }
         }
 
-        // Collect all paths that have been updated and emit an event.
-        ctx.emit(RepositoryMetadataEvent::FileTreeUpdated {
-            paths: repo_updates.keys().cloned().collect(),
-        });
-        // Apply updates to each affected repository asynchronously.
-        // Phase 1 (background thread): compute lightweight mutations via filesystem I/O.
-        // Phase 2 (main thread callback): apply mutations directly to the tree — no clone needed.
-        for (repo_path, repo_scoped_update) in repo_updates {
-            if let Some(IndexedRepoState::Indexed(state)) = self.repositories.get(&repo_path) {
-                let repo_path_clone = repo_path.clone();
-                let gitignores_clone = state.gitignores.clone();
-                let force_included_paths = self.force_included_paths.clone();
-                let standing_query_definitions = self.standing_query_definitions.clone();
-                let lazy_load = self.lazy_loaded_paths.contains_key(&repo_path);
-                let task_repo_path = repo_path.clone();
-                let task_future_id = Rc::new(Cell::new(None));
-                let task_future_id_for_completion = task_future_id.clone();
-                let update_handle = ctx.spawn(
-                    async move {
-                        let (mutations, standing_results, removed_roots) =
-                            Self::compute_file_tree_mutations(
-                                &repo_scoped_update,
-                                &gitignores_clone,
-                                &force_included_paths,
-                                &standing_query_definitions,
-                                lazy_load,
-                            )
-                            .await;
-                        (
-                            mutations,
-                            standing_results,
-                            removed_roots,
-                            repo_path_clone,
-                            lazy_load,
-                        )
-                    },
-                    move |model,
-                          (mutations, discovered_results, removed_roots, repo_path, lazy_load),
-                          ctx| {
-                        if model
-                            .finish_watcher_update_task(
-                                &repo_path,
-                                task_future_id_for_completion.get(),
-                            )
-                            .is_none()
-                        {
-                            return;
-                        }
-
-                        if let Some(IndexedRepoState::Indexed(state)) =
-                            model.repositories.get_mut(&repo_path)
-                        {
-                            let mut update = Self::apply_file_tree_mutations(
-                                &mut state.entry,
-                                mutations,
-                                lazy_load,
-                                true,
-                            )
-                            .expect("update tracking was enabled");
-                            let standing_delta = model
-                                .standing_results
-                                .entry(repo_path.clone())
-                                .or_default()
-                                .replace_subtrees(&removed_roots, discovered_results);
-                            model.refresh_symlink_targets(&repo_path, ctx);
-                            update.standing_results_delta = standing_delta.clone();
-                            ctx.emit(RepositoryMetadataEvent::FileTreeEntryUpdated {
-                                path: repo_path.clone(),
-                                update_type: MetadataUpdateType::IncrementalUpdate(update.clone()),
-                            });
-                            if !standing_delta.is_empty() {
-                                ctx.emit(RepositoryMetadataEvent::StandingQueryResultsUpdated {
-                                    path: repo_path.clone(),
-                                    delta: standing_delta,
-                                });
-                            }
-                            if model.emit_incremental_updates {
-                                ctx.emit(RepositoryMetadataEvent::IncrementalUpdateReady {
-                                    update,
-                                });
-                            }
-                        }
-
-                        // Drop per-directory watches for any directory that was
-                        // deleted or moved away (along with their tracked
-                        // descendants). Without this their stale `extra_dirs`
-                        // entries would make `watch_subdir` skip re-watching if a
-                        // directory is later recreated at the same path.
-                        for removed in &removed_roots {
-                            model.unwatch_removed_subtree(&repo_path, removed, ctx);
-                        }
-                    },
-                );
-                task_future_id.set(Some(update_handle.future_id()));
-                self.track_watcher_update_task(task_repo_path, update_handle);
+        for repo_path in &repos_to_rescan {
+            let expanded_dirs = self.collect_loaded_lazy_dirs(repo_path);
+            if let Err(error) = self.refresh_repository(repo_path, expanded_dirs, ctx) {
+                log::warn!("Failed to rescan repository {repo_path}: {error}");
             }
+        }
+
+        repo_updates
+            .retain(|repo_path, update| !update.is_empty() && !repos_to_rescan.contains(repo_path));
+
+        let updated_paths: Vec<StandardizedPath> = repo_updates
+            .keys()
+            .chain(repos_to_rescan.iter())
+            .cloned()
+            .collect();
+        if !updated_paths.is_empty() {
+            ctx.emit(RepositoryMetadataEvent::FileTreeUpdated {
+                paths: updated_paths,
+            });
+        }
+
+        // Apply updates to each affected repository serially per repo so an older, slower
+        // directory walk cannot overwrite a newer incremental addition.
+        for (repo_path, repo_scoped_update) in repo_updates {
+            self.enqueue_or_spawn_watcher_update(repo_path, repo_scoped_update, ctx);
+        }
+    }
+
+    /// Returns whether a watcher upsert event can be skipped without spawning background I/O.
+    ///
+    /// Skips:
+    /// - The repository root itself (cannot be inserted as a child via `AddDirectorySubtree`).
+    /// - Modify-only events on directories already tracked in the tree (prevents mtime bumps
+    ///   from triggering full-subtree walks and clobbering expanded gitignored folders).
+    /// - Events beneath an unloaded gitignored ancestor (e.g. `target/` during builds), unless
+    ///   the path is force-included or could affect standing queries.
+    #[cfg(feature = "local_fs")]
+    fn should_skip_watcher_upsert(
+        &self,
+        repo_path: &StandardizedPath,
+        path: &Path,
+        is_modify_only: bool,
+    ) -> bool {
+        let Some(IndexedRepoState::Indexed(state)) = self.repositories.get(repo_path) else {
+            return false;
+        };
+        let Ok(std_path) = StandardizedPath::try_from_local(path) else {
+            return false;
+        };
+
+        if std_path == *repo_path {
+            return true;
+        }
+
+        if is_modify_only
+            && matches!(
+                state.entry.get(&std_path),
+                Some(FileTreeEntryState::Directory(_))
+            )
+        {
+            return true;
+        }
+
+        if !matches_force_included_path(path, &self.force_included_paths)
+            && !self.standing_query_definitions.might_match_path(path)
+        {
+            for ancestor in std_path
+                .ancestors()
+                .skip(1)
+                .take_while(|ancestor| ancestor.starts_with(repo_path))
+            {
+                if matches!(
+                    state.entry.get(&ancestor),
+                    Some(FileTreeEntryState::Directory(dir)) if dir.ignored && !dir.loaded
+                ) {
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn enqueue_or_spawn_watcher_update(
+        &mut self,
+        repo_path: StandardizedPath,
+        repo_scoped_update: RepoUpdate,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if repo_scoped_update.is_empty() {
+            return;
+        }
+
+        match self.repositories.get(&repo_path) {
+            Some(IndexedRepoState::Pending(_)) => {
+                self.pending_watcher_updates
+                    .entry(repo_path)
+                    .or_default()
+                    .merge(repo_scoped_update);
+            }
+            Some(IndexedRepoState::Indexed(_))
+                if self.watcher_update_tasks.contains_key(&repo_path)
+                    || self.has_refresh_in_flight(&repo_path) =>
+            {
+                self.pending_watcher_updates
+                    .entry(repo_path)
+                    .or_default()
+                    .merge(repo_scoped_update);
+            }
+            Some(IndexedRepoState::Indexed(_)) => {
+                self.spawn_watcher_update(repo_path, repo_scoped_update, ctx);
+            }
+            Some(IndexedRepoState::Failed(_)) | None => {}
         }
     }
 
     #[cfg(feature = "local_fs")]
-    fn find_repository_for_path_string(&self, path_str: &str) -> Option<StandardizedPath> {
+    fn has_refresh_in_flight(&self, repo_path: &StandardizedPath) -> bool {
+        let key = BuildTaskKey::new(repo_path.clone(), repo_path.clone());
+        matches!(
+            self.build_tasks.get(&key),
+            Some(task) if task.kind == BuildTaskKind::Refresh
+        )
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn drain_pending_watcher_update(
+        &mut self,
+        repo_path: &StandardizedPath,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if self.watcher_update_tasks.contains_key(repo_path)
+            || self.has_refresh_in_flight(repo_path)
+            || !matches!(
+                self.repositories.get(repo_path),
+                Some(IndexedRepoState::Indexed(_))
+            )
+        {
+            return;
+        }
+        if let Some(pending_update) = self.pending_watcher_updates.remove(repo_path)
+            && !pending_update.is_empty()
+        {
+            self.spawn_watcher_update(repo_path.clone(), pending_update, ctx);
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn spawn_watcher_update(
+        &mut self,
+        repo_path: StandardizedPath,
+        repo_scoped_update: RepoUpdate,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let Some(IndexedRepoState::Indexed(state)) = self.repositories.get(&repo_path) else {
+            return;
+        };
+
+        let repo_path_clone = repo_path.clone();
+        let gitignores_clone = state.gitignores.clone();
+        let force_included_paths = self.force_included_paths.clone();
+        let standing_query_definitions = self.standing_query_definitions.clone();
+        let lazy_load = self.lazy_loaded_paths.contains_key(&repo_path);
+        let task_repo_path = repo_path.clone();
+        let task_future_id = Rc::new(Cell::new(None));
+        let task_future_id_for_completion = task_future_id.clone();
+        let update_handle = ctx.spawn(
+            async move {
+                let (mutations, standing_results, removed_roots) =
+                    Self::compute_file_tree_mutations(
+                        &repo_scoped_update,
+                        &gitignores_clone,
+                        &force_included_paths,
+                        &standing_query_definitions,
+                        lazy_load,
+                    )
+                    .await;
+                (
+                    mutations,
+                    standing_results,
+                    removed_roots,
+                    repo_path_clone,
+                    lazy_load,
+                )
+            },
+            move |model,
+                  (mutations, discovered_results, removed_roots, repo_path, lazy_load),
+                  ctx| {
+                if model
+                    .finish_watcher_update_task(&repo_path, task_future_id_for_completion.get())
+                    .is_none()
+                {
+                    return;
+                }
+
+                if let Some(IndexedRepoState::Indexed(state)) =
+                    model.repositories.get_mut(&repo_path)
+                {
+                    let mut update = Self::apply_file_tree_mutations(
+                        &mut state.entry,
+                        mutations,
+                        lazy_load,
+                        true,
+                    )
+                    .expect("update tracking was enabled");
+                    let standing_delta = model
+                        .standing_results
+                        .entry(repo_path.clone())
+                        .or_default()
+                        .replace_subtrees(&removed_roots, discovered_results);
+                    model.refresh_symlink_targets(&repo_path, ctx);
+                    update.standing_results_delta = standing_delta.clone();
+                    let has_tree_changes =
+                        !update.remove_entries.is_empty() || !update.update_entries.is_empty();
+                    if has_tree_changes {
+                        ctx.emit(RepositoryMetadataEvent::FileTreeEntryUpdated {
+                            path: repo_path.clone(),
+                            update_type: MetadataUpdateType::IncrementalUpdate(update.clone()),
+                        });
+                    }
+                    if !standing_delta.is_empty() {
+                        ctx.emit(RepositoryMetadataEvent::StandingQueryResultsUpdated {
+                            path: repo_path.clone(),
+                            delta: standing_delta,
+                        });
+                    }
+                    if model.emit_incremental_updates
+                        && (has_tree_changes || !update.standing_results_delta.is_empty())
+                    {
+                        ctx.emit(RepositoryMetadataEvent::IncrementalUpdateReady { update });
+                    }
+                }
+
+                // Drop per-directory watches for any directory that was deleted or moved away
+                // (along with their tracked descendants). Without this their stale `extra_dirs`
+                // entries would make `watch_subdir` skip re-watching if a directory is later
+                // recreated at the same path.
+                for removed in &removed_roots {
+                    model.unwatch_removed_subtree(&repo_path, removed, ctx);
+                }
+
+                model.drain_pending_watcher_update(&repo_path, ctx);
+            },
+        );
+        task_future_id.set(Some(update_handle.future_id()));
+        self.track_watcher_update_task(task_repo_path, update_handle);
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn find_repositories_for_deleted_path(&self, path: &Path) -> Vec<StandardizedPath> {
+        let Ok(std_path) = StandardizedPath::try_from_local(path) else {
+            return Vec::new();
+        };
+        self.find_repositories_for_standardized_path(&std_path)
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn find_repositories_for_standardized_path(
+        &self,
+        path: &StandardizedPath,
+    ) -> Vec<StandardizedPath> {
         self.repositories
             .iter()
             .filter(|(repo_path, state)| {
-                let repo_path_str = repo_path.as_str();
-                path_str.starts_with(repo_path_str) && matches!(state, IndexedRepoState::Indexed(_))
+                path.starts_with(repo_path)
+                    && matches!(
+                        state,
+                        IndexedRepoState::Indexed(_) | IndexedRepoState::Pending(_)
+                    )
             })
-            .max_by_key(|(repo_path, _)| repo_path.as_str().len())
             .map(|(repo_path, _)| repo_path.clone())
+            .collect()
     }
 
     #[cfg(feature = "local_fs")]
@@ -744,11 +1021,17 @@ impl LocalRepoMetadataModel {
     }
 
     #[cfg(feature = "local_fs")]
-    fn find_repository_for_watcher_entry_path(&self, path: &Path) -> Option<StandardizedPath> {
-        StandardizedPath::try_from_local(path)
+    fn find_repositories_for_watcher_entry_path(&self, path: &Path) -> Vec<StandardizedPath> {
+        if let Ok(std_path) = StandardizedPath::try_from_local(path) {
+            let matches = self.find_repositories_for_standardized_path(&std_path);
+            if !matches.is_empty() {
+                return matches;
+            }
+        }
+        StandardizedPath::from_local_canonicalized(path)
             .ok()
-            .and_then(|path| self.find_repository_for_standardized_path(&path))
-            .or_else(|| self.find_repository_for_path(path))
+            .map(|std_path| self.find_repositories_for_standardized_path(&std_path))
+            .unwrap_or_default()
     }
 
     #[cfg(feature = "local_fs")]
@@ -869,11 +1152,337 @@ impl LocalRepoMetadataModel {
 
     #[cfg(feature = "local_fs")]
     fn abort_watcher_update_tasks_for_repo(&mut self, repo_path: &StandardizedPath) {
+        self.pending_watcher_updates.remove(repo_path);
         if let Some(tasks) = self.watcher_update_tasks.remove(repo_path) {
             for handle in tasks.into_values() {
                 handle.abort();
             }
         }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn register_repo_watch(
+        &mut self,
+        repo_path: &StandardizedPath,
+        local_path: &Path,
+        root_mode: RootWatchMode,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        if let Some(existing) = self.repo_watches.get(repo_path)
+            && existing.root_mode == root_mode
+        {
+            return;
+        }
+
+        let recursive_mode = match root_mode {
+            RootWatchMode::Recursive => RecursiveMode::Recursive,
+            RootWatchMode::NonRecursive => RecursiveMode::NonRecursive,
+        };
+        // Replace any prior registration, dropping its root watch and stale
+        // per-directory watches before re-registering (e.g. a lazy
+        // non-recursive root upgraded to a recursive git repo, whose old
+        // per-dir watches would otherwise duplicate the recursive coverage).
+        let previous = self.repo_watches.insert(
+            repo_path.clone(),
+            RepoWatch {
+                root_mode,
+                extra_dirs: HashSet::new(),
+            },
+        );
+        if let Some(ref watcher) = self.watcher {
+            let watch_path = local_path.to_path_buf();
+            let gitignores = crate::gitignores_for_directory(&watch_path);
+            let force_included_paths = self.force_included_paths.clone();
+            let had_previous = previous.is_some();
+            let previous_extra: Vec<PathBuf> = previous
+                .map(|prev| {
+                    prev.extra_dirs
+                        .iter()
+                        .filter_map(|dir| dir.to_local_path())
+                        .collect()
+                })
+                .unwrap_or_default();
+            watcher.update(ctx, |watcher, _ctx| {
+                if had_previous {
+                    std::mem::drop(watcher.unregister_path(&watch_path));
+                }
+                for dir in &previous_extra {
+                    std::mem::drop(watcher.unregister_path(dir));
+                }
+                std::mem::drop(watcher.register_path(
+                    &watch_path,
+                    repo_watch_filter(watch_path.clone(), gitignores, force_included_paths),
+                    recursive_mode,
+                ));
+            });
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn unregister_repo_watch(
+        &mut self,
+        repo_path: &StandardizedPath,
+        ctx: &mut ModelContext<Self>,
+    ) {
+        let removed = self.repo_watches.remove(repo_path);
+        if let Some(ref watcher) = self.watcher {
+            // Uniform teardown: the root watch lives on the repo path,
+            // plus any on-demand per-directory watches in `extra_dirs`.
+            let mut paths_to_unregister: Vec<PathBuf> =
+                repo_path.to_local_path().into_iter().collect();
+            if let Some(removed) = removed {
+                paths_to_unregister.extend(
+                    removed
+                        .extra_dirs
+                        .iter()
+                        .filter_map(|dir| dir.to_local_path()),
+                );
+            }
+            watcher.update(ctx, |watcher, _ctx| {
+                for path in &paths_to_unregister {
+                    std::mem::drop(watcher.unregister_path(path));
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "local_fs")]
+    fn collect_loaded_lazy_dirs(&self, repo_path: &StandardizedPath) -> Vec<StandardizedPath> {
+        let Some(IndexedRepoState::Indexed(state)) = self.repositories.get(repo_path) else {
+            return Vec::new();
+        };
+        let lazy_load = self.lazy_loaded_paths.contains_key(repo_path);
+        let mut loaded_dirs = Vec::new();
+        let mut stack = vec![repo_path.clone()];
+        while let Some(dir_path) = stack.pop() {
+            for child in state.entry.child_paths(&dir_path) {
+                if let Some(FileTreeEntryState::Directory(dir)) = state.entry.get(child)
+                    && dir.loaded
+                {
+                    let child_path = (*dir.path).clone();
+                    if lazy_load || dir.ignored {
+                        loaded_dirs.push(child_path.clone());
+                    }
+                    stack.push(child_path);
+                }
+            }
+        }
+        loaded_dirs
+    }
+
+    /// Re-scans a tracked repository or lazy-loaded directory from disk in the background
+    /// without clearing the current tree (avoiding loading-state flicker).
+    ///
+    /// Preserves any directories listed in `expanded_dirs` (as well as already-loaded ignored
+    /// or lazy subdirectories) by re-loading them on disk after rebuilding the base tree.
+    #[cfg(feature = "local_fs")]
+    pub fn refresh_repository(
+        &mut self,
+        repo_path: &StandardizedPath,
+        expanded_dirs: Vec<StandardizedPath>,
+        ctx: &mut ModelContext<Self>,
+    ) -> Result<(), RepoMetadataError> {
+        match self.repositories.get(repo_path) {
+            Some(IndexedRepoState::Indexed(_)) => {}
+            Some(IndexedRepoState::Pending(_)) => return Ok(()),
+            Some(IndexedRepoState::Failed(_)) => {
+                return Err(RepoMetadataError::RepositoryIndexingFailed);
+            }
+            None => return Err(RepoMetadataError::RepoNotFound(repo_path.to_string())),
+        }
+
+        let local_path = repo_path
+            .to_local_path()
+            .ok_or_else(|| RepoMetadataError::PathEncodingMismatch(repo_path.clone()))?;
+        if !local_path.exists() {
+            return Err(RepoMetadataError::RepoNotFound(repo_path.to_string()));
+        }
+        if !local_path.is_dir() {
+            return Err(RepoMetadataError::InvalidPath(
+                "Repository path must be a directory".to_string(),
+            ));
+        }
+
+        let task_key = BuildTaskKey::new(repo_path.clone(), repo_path.clone());
+        if let Some(existing) = self.build_tasks.get(&task_key) {
+            match existing.kind {
+                BuildTaskKind::Index => return Ok(()),
+                BuildTaskKind::Refresh | BuildTaskKind::DirectoryLoad => {
+                    if let Some(prev) = self.build_tasks.remove(&task_key) {
+                        prev.handle.abort();
+                        Self::notify_completion_waiters(
+                            prev.completion_waiters,
+                            Err("Build task was superseded".to_string()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let lazy_load = self.lazy_loaded_paths.contains_key(repo_path);
+        let root_mode = if lazy_load && cfg!(target_os = "linux") {
+            RootWatchMode::NonRecursive
+        } else {
+            RootWatchMode::Recursive
+        };
+        self.register_repo_watch(repo_path, &local_path, root_mode, ctx);
+
+        let mut dirs_to_preserve: HashSet<StandardizedPath> = expanded_dirs
+            .into_iter()
+            .filter(|dir| dir != repo_path && dir.starts_with(repo_path))
+            .collect();
+        dirs_to_preserve.extend(self.collect_loaded_lazy_dirs(repo_path));
+        let mut sorted_dirs: Vec<StandardizedPath> = dirs_to_preserve.into_iter().collect();
+        sorted_dirs.sort_by_key(|dir| dir.as_str().len());
+
+        let repo_path_for_build = repo_path.clone();
+        let local_path_for_build = local_path;
+        let force_included_paths = self.force_included_paths.clone();
+        let standing_query_definitions = self.standing_query_definitions.clone();
+        let task_key_for_completion = task_key.clone();
+        let task_future_id = Rc::new(Cell::new(None));
+        let task_future_id_for_completion = task_future_id.clone();
+
+        let build_handle = ctx.spawn(
+            async move {
+                let mut files = Vec::new();
+                let mut file_limit = MAX_FILES_PER_REPO;
+                let mut gitignores = if lazy_load {
+                    Vec::new()
+                } else {
+                    gitignores_for_directory(&local_path_for_build)
+                };
+                let mut standing_results = StandingQueryResults::default();
+                let options = if lazy_load {
+                    BuildTreeOptions {
+                        max_depth: 1,
+                        current_depth: 0,
+                        ignored_path_strategy: &IgnoredPathStrategy::Include,
+                        force_included_paths: &force_included_paths,
+                        budget_exceeded_behavior: BudgetExceededBehavior::StopAndLazyLoad,
+                    }
+                } else {
+                    BuildTreeOptions {
+                        max_depth: MAX_TREE_DEPTH,
+                        current_depth: 0,
+                        ignored_path_strategy: &IgnoredPathStrategy::IncludeLazy,
+                        force_included_paths: &force_included_paths,
+                        budget_exceeded_behavior: BudgetExceededBehavior::StopAndLazyLoad,
+                    }
+                };
+
+                let build_result = Entry::build_tree_with_standing_queries(
+                    &local_path_for_build,
+                    &mut files,
+                    &mut gitignores,
+                    Some(&mut file_limit),
+                    options,
+                    false,
+                    &mut standing_results,
+                    &standing_query_definitions,
+                )
+                .await;
+
+                let entry_result = match build_result {
+                    Ok(root_entry) => {
+                        let mut file_tree_entry = FileTreeEntry::from(root_entry);
+                        let mut loaded_subdirs = Vec::new();
+                        for dir_path in sorted_dirs {
+                            let needs_load = matches!(
+                                file_tree_entry.get(&dir_path),
+                                Some(FileTreeEntryState::Directory(dir)) if !dir.loaded
+                            );
+                            if !needs_load {
+                                continue;
+                            }
+                            let ancestor_is_ignored = file_tree_entry
+                                .get(&dir_path)
+                                .is_some_and(|entry| entry.ignored());
+                            let mut sub_quota = LAZY_LOAD_FILE_LIMIT;
+                            let mut sub_files = Vec::new();
+                            let mut sub_gitignores = gitignores.clone();
+                            if let Ok(sub_entry) = Entry::build_tree_with_ignored_ancestor(
+                                dir_path.to_local_path_lossy(),
+                                &mut sub_files,
+                                &mut sub_gitignores,
+                                Some(&mut sub_quota),
+                                1,
+                                0,
+                                &IgnoredPathStrategy::Include,
+                                ancestor_is_ignored,
+                            )
+                            .await
+                            {
+                                file_tree_entry
+                                    .insert_entry_at_path(Arc::new(dir_path.clone()), sub_entry);
+                                loaded_subdirs.push(dir_path);
+                            }
+                        }
+                        Ok((file_tree_entry, loaded_subdirs))
+                    }
+                    Err(error) => Err(error),
+                };
+
+                (
+                    repo_path_for_build,
+                    entry_result,
+                    gitignores,
+                    standing_results,
+                )
+            },
+            move |model, (repo_path, entry_result, gitignores, standing_results), ctx| {
+                if model
+                    .finish_build_task(
+                        &task_key_for_completion,
+                        task_future_id_for_completion.get(),
+                    )
+                    .is_none()
+                {
+                    return;
+                }
+
+                match entry_result {
+                    Ok((refreshed_entry, loaded_subdirs)) => {
+                        if let Some(IndexedRepoState::Indexed(state)) =
+                            model.repositories.get_mut(&repo_path)
+                        {
+                            state.entry = refreshed_entry;
+                            state.gitignores = Arc::new(gitignores);
+                            let standing_delta = model
+                                .standing_results
+                                .entry(repo_path.clone())
+                                .or_default()
+                                .replace_subtrees(
+                                    std::slice::from_ref(&repo_path),
+                                    standing_results,
+                                );
+                            model.refresh_symlink_targets(&repo_path, ctx);
+                            for dir_path in &loaded_subdirs {
+                                model.watch_subdir(&repo_path, dir_path, ctx);
+                            }
+                            ctx.emit(RepositoryMetadataEvent::FileTreeEntryUpdated {
+                                path: repo_path.clone(),
+                                update_type: MetadataUpdateType::FullReplace,
+                            });
+                            if !standing_delta.is_empty() {
+                                ctx.emit(RepositoryMetadataEvent::StandingQueryResultsUpdated {
+                                    path: repo_path.clone(),
+                                    delta: standing_delta,
+                                });
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        log::warn!("Failed to refresh repository {repo_path}: {error:?}");
+                    }
+                }
+
+                model.drain_pending_watcher_update(&repo_path, ctx);
+            },
+        );
+        task_future_id.set(Some(build_handle.future_id()));
+        self.track_build_task(task_key, BuildTaskKind::Refresh, build_handle);
+        Ok(())
     }
 
     fn abort_builds_for_repo(&mut self, repo_path: &StandardizedPath) {
@@ -929,54 +1538,7 @@ impl LocalRepoMetadataModel {
         // Record how this root is watched and register it with the watcher (if
         // any).
         #[cfg(feature = "local_fs")]
-        {
-            let recursive_mode = match root_mode {
-                RootWatchMode::Recursive => RecursiveMode::Recursive,
-                RootWatchMode::NonRecursive => RecursiveMode::NonRecursive,
-            };
-            // Replace any prior registration, dropping its root watch and stale
-            // per-directory watches before re-registering (e.g. a lazy
-            // non-recursive root upgraded to a recursive git repo, whose old
-            // per-dir watches would otherwise duplicate the recursive coverage).
-            let previous = self.repo_watches.insert(
-                repo_path.clone(),
-                RepoWatch {
-                    root_mode,
-                    extra_dirs: HashSet::new(),
-                },
-            );
-            if let Some(ref watcher) = self.watcher {
-                let watch_path = local_path.clone();
-                // Build the gitignore set (root + global) and force-included
-                // path list so the descend filter prunes gitignored subtrees
-                // while still watching registered force-included paths (e.g.
-                // skills).
-                let gitignores = crate::gitignores_for_directory(&watch_path);
-                let force_included_paths = self.force_included_paths.clone();
-                let had_previous = previous.is_some();
-                let previous_extra: Vec<PathBuf> = previous
-                    .map(|prev| {
-                        prev.extra_dirs
-                            .iter()
-                            .filter_map(|dir| dir.to_local_path())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                watcher.update(ctx, |watcher, _ctx| {
-                    if had_previous {
-                        std::mem::drop(watcher.unregister_path(&watch_path));
-                    }
-                    for dir in &previous_extra {
-                        std::mem::drop(watcher.unregister_path(dir));
-                    }
-                    std::mem::drop(watcher.register_path(
-                        &watch_path,
-                        repo_watch_filter(watch_path.clone(), gitignores, force_included_paths),
-                        recursive_mode,
-                    ));
-                });
-            }
-        }
+        self.register_repo_watch(&repo_path, &local_path, root_mode, ctx);
 
         // Insert the repository state into the map
         let repo_path_for_event = repo_path.clone();
@@ -985,8 +1547,11 @@ impl LocalRepoMetadataModel {
         self.refresh_symlink_targets(&repo_path_for_event, ctx);
 
         ctx.emit(RepositoryMetadataEvent::RepositoryUpdated {
-            path: repo_path_for_event,
+            path: repo_path_for_event.clone(),
         });
+
+        #[cfg(feature = "local_fs")]
+        self.drain_pending_watcher_update(&repo_path_for_event, ctx);
 
         Ok(())
     }
@@ -1006,28 +1571,7 @@ impl LocalRepoMetadataModel {
             self.clear_symlink_targets_for_repo(repo_path, ctx);
             // Drop the recorded watch entry and unregister from the watcher.
             #[cfg(feature = "local_fs")]
-            {
-                let removed = self.repo_watches.remove(repo_path);
-                if let Some(ref watcher) = self.watcher {
-                    // Uniform teardown: the root watch lives on the repo path,
-                    // plus any on-demand per-directory watches in `extra_dirs`.
-                    let mut paths_to_unregister: Vec<PathBuf> =
-                        repo_path.to_local_path().into_iter().collect();
-                    if let Some(removed) = removed {
-                        paths_to_unregister.extend(
-                            removed
-                                .extra_dirs
-                                .iter()
-                                .filter_map(|dir| dir.to_local_path()),
-                        );
-                    }
-                    watcher.update(ctx, |watcher, _ctx| {
-                        for path in &paths_to_unregister {
-                            std::mem::drop(watcher.unregister_path(path));
-                        }
-                    });
-                }
-            }
+            self.unregister_repo_watch(repo_path, ctx);
 
             ctx.emit(RepositoryMetadataEvent::RepositoryRemoved {
                 path: repo_path.clone(),
@@ -1111,6 +1655,15 @@ impl LocalRepoMetadataModel {
 
         self.lazy_loaded_paths.insert(path.clone(), 1);
         self.replace_repository_state(path.clone(), IndexedRepoState::pending());
+
+        // Start watching before scanning so files created during the initial tree walk are
+        // queued and replayed once indexing finishes.
+        let initial_watch_mode = if cfg!(target_os = "linux") {
+            RootWatchMode::NonRecursive
+        } else {
+            RootWatchMode::Recursive
+        };
+        self.register_repo_watch(path, &local_path, initial_watch_mode, ctx);
 
         let task_key = BuildTaskKey::new(path.clone(), path.clone());
         let task_future_id = Rc::new(Cell::new(None));
@@ -1915,6 +2468,11 @@ impl LocalRepoMetadataModel {
             self.replace_repository_state(std_path.clone(), IndexedRepoState::pending());
         }
 
+        // Start watching before scanning so files created while the initial tree walk is in
+        // flight are queued and replayed once indexing finishes.
+        #[cfg(feature = "local_fs")]
+        self.register_repo_watch(&std_path, &local_path, RootWatchMode::Recursive, ctx);
+
         // Use the provided repository handle instead of creating a new one
         let repository_handle = repository;
 
@@ -2124,7 +2682,11 @@ impl LocalRepoMetadataModel {
     ) {
         self.standing_results.remove(&repo_path);
         #[cfg(feature = "local_fs")]
-        self.clear_symlink_targets_for_repo(&repo_path, ctx);
+        {
+            self.pending_watcher_updates.remove(&repo_path);
+            self.clear_symlink_targets_for_repo(&repo_path, ctx);
+            self.unregister_repo_watch(&repo_path, ctx);
+        }
         self.replace_repository_state(repo_path.clone(), IndexedRepoState::Failed(error));
         ctx.emit(RepositoryMetadataEvent::UpdatingRepositoryFailed { path: repo_path });
     }

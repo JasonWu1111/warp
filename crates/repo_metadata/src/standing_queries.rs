@@ -65,6 +65,15 @@ impl StandingQueryDefinitions {
                     .any(|rule_name| file_name.eq_ignore_ascii_case(rule_name))
             })
     }
+
+    /// Returns whether `path` could affect any standing query result.
+    pub(crate) fn might_match_path(&self, path: &Path) -> bool {
+        self.is_project_rule_file(path)
+            || self.is_project_skill_file(path)
+            || self.is_project_skill_provider_directory(path)
+            || self.is_direct_project_skill_provider_child(path)
+            || self.project_skill_provider_ancestor(path).is_some()
+    }
 }
 
 /// A path retained by a standing query.

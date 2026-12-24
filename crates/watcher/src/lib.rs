@@ -107,6 +107,12 @@ pub struct BulkFilesystemWatcherEvent {
 
     /// Mapping from rename target to rename source.
     pub moved: HashMap<PathBuf, PathBuf>,
+
+    /// Paths where the OS watcher reported dropped events and requested a rescan.
+    pub rescan: HashSet<PathBuf>,
+
+    /// Whether the OS watcher requested a rescan without specific paths.
+    pub rescan_all: bool,
 }
 
 impl BulkFilesystemWatcherEvent {
@@ -127,6 +133,8 @@ impl BulkFilesystemWatcherEvent {
             && self.modified.is_empty()
             && self.deleted.is_empty()
             && self.moved.is_empty()
+            && self.rescan.is_empty()
+            && !self.rescan_all
     }
 }
 
@@ -290,6 +298,15 @@ fn deduplicate_and_merge_raw_notifier_events(
 
     let mut rename_from = None;
     for fs_event in raw_fs_events {
+        if fs_event.event.need_rescan() {
+            if fs_event.event.paths.is_empty() {
+                update.rescan_all = true;
+            } else {
+                update.rescan.extend(fs_event.event.paths.iter().cloned());
+            }
+            continue;
+        }
+
         match fs_event.event.kind {
             // Create and modify should always be preserved.
             EventKind::Create(_) => created.extend(fs_event.event.paths.clone()),
@@ -301,8 +318,20 @@ fn deduplicate_and_merge_raw_notifier_events(
 
             // If a path is created and then removed, we should not keep this path in the update event.
             // If a path is modified / moved and then removed, we should only keep the remove event.
+            // If the path still exists on disk (e.g. a remove+recreate coalesced by macOS FSEvents),
+            // emit both remove and create so consumers replace stale state with the recreated entry.
             EventKind::Remove(_) => {
                 for path in &fs_event.event.paths {
+                    if path.exists() {
+                        modified.remove(path);
+                        update.deleted.insert(match update.moved.remove(path) {
+                            Some(source) => source,
+                            None => path.clone(),
+                        });
+                        created.insert(path.clone());
+                        continue;
+                    }
+
                     if created.remove(path) {
                         continue;
                     }
