@@ -137,3 +137,63 @@ fn allowed_root_prefers_enclosing_git_repo_root() {
     let fallback = allowed_root_for_local_markdown(non_git).expect("should fall back to parent");
     assert_eq!(fallback, PathBuf::from("/tmp/standalone"));
 }
+
+fn document(markdown: &str, fragment: Option<&str>) -> String {
+    let color = "#808080".to_owned();
+    let theme = MarkdownThemeColors {
+        bg: color.clone(),
+        surface: color.clone(),
+        surface_alt: color.clone(),
+        fg: color.clone(),
+        muted: color.clone(),
+        border: color.clone(),
+        accent: color.clone(),
+        code_bg: color,
+        is_dark: true,
+    };
+    render_markdown_document(markdown, "design.md", fragment, &theme)
+}
+
+#[test]
+fn mermaid_blocks_keep_their_source_for_the_page_to_draw() {
+    for language in ["mermaid", "Mermaid"] {
+        let html = render_markdown_to_html_body(&format!("```{language}\nA --> B[<b>]\n```"));
+        assert!(html.contains(MERMAID_BLOCK_OPENING_TAG), "{html}");
+        assert!(
+            html.contains("A --&gt; B[&lt;b&gt;]</code></pre>"),
+            "{html}"
+        );
+    }
+
+    let html = render_markdown_to_html_body("```rust\nfn main() {}\n```");
+    assert!(!html.contains(MERMAID_BLOCK_OPENING_TAG));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn only_pages_with_mermaid_blocks_load_the_library() {
+    let with_diagram = document("- item\n\n  ```mermaid\n  graph LR\n  A --> B\n  ```", None);
+    assert!(with_diagram.contains(RENDER_MERMAID_BLOCKS_JS));
+    assert!(with_diagram.contains("globalThis[\"mermaid\"]"));
+
+    let without_diagram = document("Some `mermaid` text\n\n```js\nmermaid\n```", None);
+    assert!(!without_diagram.contains("globalThis[\"mermaid\"]"));
+    assert!(!without_diagram.contains("mermaid.initialize"));
+}
+
+/// The library is inlined, so a closing tag inside it would end the script early.
+#[cfg(target_os = "macos")]
+#[test]
+fn mermaid_library_can_be_inlined() {
+    let library = ASSETS.get(MERMAID_LIBRARY_PATH).unwrap();
+    let library = std::str::from_utf8(&library).unwrap().to_lowercase();
+    assert!(!library.contains("</script"));
+    assert!(!library.contains("<script"));
+}
+
+#[test]
+fn page_scrolls_to_the_requested_fragment() {
+    let html = document("## Goal", Some("goal"));
+    assert!(html.contains("document.getElementById(\"goal\")?.scrollIntoView()"));
+    assert!(!document("## Goal", None).contains("window.scrollToInitialFragment = "));
+}
